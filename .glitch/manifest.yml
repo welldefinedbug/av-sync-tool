@@ -1,0 +1,36 @@
+schema_version: 1
+distribution_profile: public
+policy_version: "0.1.0"
+source: welldefinedbug/glitch
+source_commit: dddc59c6b2e1f610948c57a07321493f29f670e0
+files:
+  - path: .glitch/protocols/README.md
+    sha256: c5c9da4ead103b59cdc221354dde0ab1313c066bb973432c8e931e240391079a
+  - path: .glitch/protocols/agent-collaboration.md
+    sha256: 11e49cf49c9670a1df9d42257ef6d5f5dee921702227610312f2eb58fc50d6ca
+  - path: .glitch/protocols/authority.md
+    sha256: e2f3646f0e28bc22dbf162ff07efccde6d35f30ad0bd1197297c390533d2eee9
+  - path: .glitch/protocols/context-management.md
+    sha256: 1a6a8db5ff737d05859f646f5f0166d850aa8cb59f291b67892be496e5d499c3
+  - path: .glitch/protocols/distribution-audit.md
+    sha256: c70abc1d4ca51727fe5a06c5c65265d38df2db4d53b42e01a990e0615e13ec24
+  - path: .glitch/protocols/git-workflow.md
+    sha256: f76b5a9eef517cc3e6b8923709f6dd8a3cc3c4fc8460eb50fc56d159b51f66ec
+  - path: .glitch/protocols/migration.md
+    sha256: 3199bec0a0eee7449184972c558bfa168cba7e66f1d04c7b7f996fefe4be9c2e
+  - path: .glitch/protocols/task-lifecycle.md
+    sha256: c74a52f8406b0cab0cbdc3766f8b0d6f2bbea6ec3cf368e3915dc9d2c3333f53
+  - path: .glitch/standards/README.md
+    sha256: 212ce75c3b95cd618459972257debc86eca7c8d00b436dc3e04d3e225431c2b2
+  - path: .glitch/standards/definition-of-done.md
+    sha256: 5c375c3f063254a39fb10fca07e3f1f5a188ddd5ae0055e5946e650592a48d56
+  - path: .glitch/standards/development.md
+    sha256: 8860ed817cd5277c6ea87126c00f8bb889f05ddd8ad2a1530df1c1a34bd0608b
+  - path: .glitch/standards/documentation.md
+    sha256: 7c4b666d06f89b16f67565fdd5a08d935f4d30bf6597d4d6e36c7251186a8430
+  - path: .glitch/standards/repository.md
+    sha256: cbbe77a4d2bb1bbcd9bcb561863f02d1f9f5284abea36b9710108498d2a609a9
+  - path: .glitch/standards/security.md
+    sha256: f9d7bac5e02b4dae0052da6288d569162760a773a8e1543f97725ccdad199e5f
+  - path: .glitch/standards/testing.md
+    sha256: 4b5547b68f12ae056d485f1f01c490ce023f887bf8c2997cd12f5ce95af12b15

@@ -1,0 +1,22 @@
+schema_version: 1
+project:
+  id: emdr
+  name: Audio Visual Sync Tool
+  repository: welldefinedbug/av-sync-tool
+  default_branch: main
+glitch:
+  distribution_profile: public
+  policy_receipt: .glitch/manifest.yml
+linear:
+  mapping: private-registry
+agents:
+  design: chatgpt
+  core: claude-code
+  application: cursor
+  review: codex
+documentation:
+  definition: docs/definition.md
+  requirements: docs/requirements.md
+  architecture: docs/architecture.md
+  development: docs/development.md
+  decisions: docs/decisions/
