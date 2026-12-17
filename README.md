@@ -48,3 +48,8 @@ Bu proje [MIT Lisansı](./LICENSE) altında lisanslanmıştır.
 - Önbellek sorunlarına karşı betiklerde `?v=` sürüm numarası kullanılır; dosyaları değiştirince `index.html` içindeki `V` değerini artırın.
 - Uzak bağlantı ücretsiz PeerJS sinyal sunucusuna ve herkese açık TURN'e bağlıdır; bazı kurumsal ağlarda bağlantı kurulamayabilir.
 
+
+## Proje dokümantasyonu
+
+- [Technical documentation](docs/README.md)
+- [Agent instructions](AGENTS.md)
