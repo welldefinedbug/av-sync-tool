@@ -1,4 +1,5 @@
 schema_version: 1
+distribution_profile: public
 policy_version: "0.1.0"
 source: welldefinedbug/glitch
 source_commit: dddc59c6b2e1f610948c57a07321493f29f670e0

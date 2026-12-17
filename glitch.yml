@@ -5,10 +5,10 @@ project:
   repository: welldefinedbug/av-sync-tool
   default_branch: main
 glitch:
+  distribution_profile: public
   policy_receipt: .glitch/manifest.yml
 linear:
-  project_id: e68e3e73-3c24-47b7-9399-a04ef0274fe0
-  team_id: 9147a041-8d67-43e8-8b12-df7c2a49a949
+  mapping: private-registry
 agents:
   design: chatgpt
   core: claude-code

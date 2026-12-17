@@ -1,7 +1,7 @@
 ## Summary
 
 ## Related Linear task
-Link or issue identifier; explain if not applicable.
+Public issue reference if available; omit private task links and identifiers. Maintainers record private traceability separately.
 
 ## Changes and scope
 
