@@ -1,3 +1,4 @@
+import { lifecycle, rtc } from './browser.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -109,6 +110,8 @@ const overflow = await m.evaluate(() => document.documentElement.scrollWidth > w
 if (overflow) fail('Mobilde yatay taşma var');
 
 if (errors.length) fail('Konsol/ağ hataları: ' + errors.join(' | '));
+await lifecycle(browser, base);
+await rtc(browser, base);
 await browser.close();
 server.close();
 if (failed) process.exit(1);
