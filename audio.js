@@ -18,6 +18,8 @@
       this.hz = 528;
       this.pitch = 'mid'; // 'low' | 'mid' | 'high'
 
+      this.transients = new Set();
+      this.testGeneration = 0;
       this.sweepNodes = null;
       this.sweepStoppingTimer = null;
     }
@@ -220,6 +222,24 @@
       }
     }
 
+    stopNow() {
+      this.testGeneration++;
+      for (const node of this.transients) node.disconnect();
+      this.transients.clear();
+      clearTimeout(this.sweepStoppingTimer);
+      this.sweepStoppingTimer = null;
+      const nodes = this.sweepNodes;
+      if (!nodes) return;
+      nodes.panner.disconnect();
+      for (const osc of [nodes.osc1, nodes.osc2, nodes.osc3]) osc.stop();
+      this.sweepNodes = null;
+    }
+
+    trackTransient(panner, source) {
+      this.transients.add(panner);
+      source.onended = () => this.transients.delete(panner);
+    }
+
     stopSweep() {
       if (!this.sweepNodes || !this.ctx) return;
       const nodes = this.sweepNodes;
@@ -297,6 +317,7 @@
       g1.connect(env);
       g2.connect(env);
       env.connect(panner);
+      this.trackTransient(panner, osc1);
       panner.connect(targetGainNode || this.masterGain);
 
       osc1.start(now);
@@ -329,6 +350,7 @@
 
       osc.connect(env);
       env.connect(panner);
+      this.trackTransient(panner, osc);
       panner.connect(this.masterGain);
 
       osc.start(now);
@@ -367,6 +389,7 @@
       osc.connect(filter);
       filter.connect(bodyEnv);
       bodyEnv.connect(panner);
+      this.trackTransient(panner, osc);
       osc.start(now);
       osc.stop(now + 0.08);
 
@@ -394,8 +417,9 @@
     }
 
     async playChannelTest(channel) {
+      const generation = this.testGeneration;
       const ok = await this.unlock();
-      if (!ok || !this.ctx || !this.compressor) return false;
+      if (generation !== this.testGeneration || !ok || !this.ctx || !this.compressor) return false;
 
       const panVal = channel === 'left' ? -1.0 : 1.0;
       const baseHz = channel === 'left' ? 528 : 639;
@@ -405,7 +429,7 @@
 
       this._playHarmonicPulse(panVal, baseHz, testGain);
       setTimeout(() => {
-        if (this.ctx && this.ctx.state === 'running') {
+        if (generation === this.testGeneration && this.ctx && this.ctx.state === 'running') {
           this._playHarmonicPulse(panVal, baseHz * 1.25, testGain);
         }
       }, 170);
