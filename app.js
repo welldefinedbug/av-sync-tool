@@ -893,7 +893,6 @@
       previewOn = false;
       live = null;
       afterPreviewEnds();
-      broadcastUpdate();
     }
 
     listen(resetCounterBtn, 'click', () => {
@@ -1103,7 +1102,7 @@
         state.theta += Math.PI * L().speed * dt;
 
         // Katılımcı akışı kendi saatiyle sürdürür; yönetici ekranı onun konumuna yetişir.
-        const rep = sync.getPatientReport();
+        const rep = sync.patientReport;
         if (rep && rep.status === 'running' && performance.now() - rep.at < 4000) {
           const ageSec = (performance.now() - rep.at) / 1000 + (sync.rttMs || 0) / 2000;
           const target = rep.theta + Math.PI * L().speed * ageSec;

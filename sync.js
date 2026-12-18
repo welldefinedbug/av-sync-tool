@@ -142,7 +142,7 @@
           msg.connectionNonce !== this.nonce || !positive(msg.seq) || msg.seq <= this.incoming ||
           typeof msg.type !== 'string' || !Object.hasOwn(this.inbound, msg.type) ||
           !record(msg.payload) || !this.inbound[msg.type](msg.payload)) return;
-      if ((msg.type === 'CONNECTION_ACK') === this.session.connected) return;
+      if (this.session.connected ? msg.type === 'CONNECTION_ACK' : msg.type !== 'CONNECTION_ACK') return;
       this.incoming = msg.seq;
       if (msg.type === 'SESSION_ENDED') this.destroy({ notifyEnd: false });
       else if (msg.type === 'STOP') this.stop(false, this.inbound !== fromHost || !msg.payload.center);
@@ -175,10 +175,9 @@
     }
 
     stop(notify = true, immediate = true) {
-      const active = this.session.permitted;
       this.session.stop();
       this.startPending = false;
-      this.options.onStop(immediate, active);
+      this.options.onStop(immediate);
       if (notify && this.session.connected) this.send('STOP', immediate ? {} : { center: true });
     }
 
@@ -339,7 +338,7 @@
       this.patientReport = this.rttMs = null;
       this.audioReady = false;
       this.pings = new Map();
-      this.sent = this.confirmed = this.pending = null;
+      this.rejected = this.sent = this.confirmed = this.pending = null;
       this.reportRequest = null;
       this.confirmBy = Infinity;
       this.lastSentAt = -Infinity;
@@ -355,10 +354,6 @@
       this.options.onSessionEnded();
     }
 
-    getPatientReport() {
-      return this.patientReport;
-    }
-
     update(config) {
       if (!this.session.open || !validSettings(config)) return false;
       if (!this.desired || !sameSettings(this.desired.config, config)) {
@@ -370,7 +365,7 @@
     }
 
     flush() {
-      if (!this.session.connected || this.pending || this.reportRequest ||
+      if (!this.session.connected || this.confirmBy !== Infinity || this.pending || this.reportRequest ||
           this.sent?.version === this.desired.version) return;
       const delay = this.lastSentAt + timing.transmission - performance.now();
       clearTimeout(this.flushTimer);
@@ -393,16 +388,18 @@
     awaitVerification() {
       if (this.confirmBy !== Infinity) return;
       this.confirmBy = performance.now() + timing.confirmation;
-      this.confirmTimer = setTimeout(() => this.checkConfirmation(performance.now()), timing.confirmation);
+      const expire = () => {
+        if (!Number.isFinite(this.confirmBy)) return;
+        const now = performance.now();
+        if (now < this.confirmBy) {
+          this.confirmTimer = setTimeout(expire, Math.ceil(this.confirmBy - now));
+        } else this.checkConfirmation(now);
+      };
+      this.confirmTimer = setTimeout(expire, timing.confirmation);
     }
 
     checkConfirmation(now) {
-      if (!Number.isFinite(this.confirmBy)) return;
-      if (now < this.confirmBy) {
-        clearTimeout(this.confirmTimer);
-        this.confirmTimer = setTimeout(() => this.checkConfirmation(performance.now()), Math.ceil(this.confirmBy - now));
-        return;
-      }
+      if (!Number.isFinite(this.confirmBy) || now < this.confirmBy) return;
       this.confirmBy = -Infinity;
       this.stop();
       this.options.onVerification('timeout');
@@ -423,6 +420,7 @@
       if (type === 'CONFIG_NACK') {
         if (p.rejectedVersion !== this.pending.version) return;
         this.startPending = false;
+        this.rejected = this.pending;
         this.options.onVerification('rejected', p.reason);
         if (this.confirmed && this.confirmed.version === p.appliedVersion) {
           this.resolve(this.confirmed, true);
@@ -467,7 +465,10 @@
       if (!this.pings.delete(p.pingId) || sample >= timing.loss) return;
       this.session.heartbeat(now);
       this.rttMs = this.rttMs === null ? sample : this.rttMs * 0.7 + sample * 0.3;
-      this.patientReport = { theta: p.theta, status: p.status, at: now };
+      if (this.session.permitted && p.pingId > this.startSeq) {
+        this.patientReport = { theta: p.theta, status: p.status, at: now };
+        if (p.status !== 'running') this.stop(false);
+      }
       this.audioReady = p.audioReady;
       this.emitStatus();
 
@@ -475,7 +476,7 @@
       if (!expected || p.pingId < expected.seq) return;
       if (p.appliedVersion !== expected.version || !expected.hash || p.configHash !== expected.hash) {
         this.askForReport();
-      } else if (this.pending || this.reportRequest) {
+      } else if (this.confirmBy !== Infinity) {
         this.resolve(expected);
       }
     }
@@ -483,17 +484,24 @@
     start(config) {
       if (!this.checkHealth() || !this.session.connected || this.session.permitted ||
           this.confirmBy === -Infinity || !this.update(config)) return;
+      if (!this.pending && this.sent === this.rejected && this.sent?.version === this.desired.version) {
+        // A fresh therapist action may retry the same values after an explicit NACK.
+        this.desired = { ...this.desired, version: this.desired.version + 1 };
+        this.options.onDesired?.(this.session.id, this.desired);
+        this.flush();
+      }
       this.startPending = true;
       this.tryStart();
     }
 
     tryStart() {
-      if (this.pending || this.reportRequest || this.confirmed?.version !== this.desired.version) return;
+      if (this.confirmBy !== Infinity || this.pending || this.reportRequest || this.confirmed?.version !== this.desired.version) return;
       this.startPending = false;
       if (!this.session.start()) return;
       this.patientReport = null;
       const theta = this.options.getTheta();
-      if (this.send('START', { configVersion: this.confirmed.version, theta })) this.options.onStart();
+      this.startSeq = this.send('START', { configVersion: this.confirmed.version, theta });
+      if (this.startSeq) this.options.onStart();
     }
   }
 
@@ -518,7 +526,7 @@
     disconnected() {
       this.options.onConnectionStatus('connecting');
       this.attempt = generateSessionId(32);
-      this.session.connecting();
+      this.session.connecting(timing.signaling);
       this.armDeadline();
       this.discover();
       this.interval = setInterval(() => {

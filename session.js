@@ -28,10 +28,10 @@
     get open() { return this.state === 'OPEN'; }
     get connected() { return this.connection === 'CONNECTED'; }
 
-    connecting() {
+    connecting(timeout = timing.loss) {
       if (!this.open || this.connected) return;
       this.connection = 'CONNECTING';
-      this.healthDeadline = performance.now() + timing.loss;
+      this.healthDeadline = performance.now() + timeout;
     }
 
     connectedAt(now) {
