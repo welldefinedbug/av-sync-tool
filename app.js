@@ -1,6 +1,7 @@
 (function (global) {
   'use strict';
 
+  const { settingsOf, sameSettings } = global.AVSession;
   const AudioEngine = global.BilateralAudioEngine;
   const { HostSyncManager, ClientSyncManager } = global.AVSync;
 
@@ -376,7 +377,6 @@
     let hostMonitorOn = false;
 
     // Önizleme: ayarlar yalnızca bu bilgisayarda denenir, "Uygula" ile katılımcıya gider.
-    const SETTING_KEYS = ['speed', 'autoStopPasses', 'shape', 'color', 'soundMode', 'hz', 'pitch'];
     let previewOn = false;
     let live = null;
     let pvTheta = 0;
@@ -389,16 +389,9 @@
     let pvRunMs = 0;
     let pvCooldownUntil = 0;
     let pvLabelShown = '';
-    const settingsOf = (src) => {
-      const o = {};
-      SETTING_KEYS.forEach((k) => {
-        o[k] = src[k];
-      });
-      return o;
-    };
     // Katılımcıda geçerli (canlı) ayarlar
     const L = () => (previewOn && live ? live : state);
-    const previewDirty = () => previewOn && SETTING_KEYS.some((k) => state[k] !== live[k]);
+    const previewDirty = () => previewOn && !sameSettings(state, live);
     let patientState = {
       connected: false,
       audioReady: false,
