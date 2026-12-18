@@ -59,3 +59,28 @@ test('shared settings use exact control values and fixed-order UTF-8 SHA-256', a
   assert.deepEqual(settingsOf(progress), settings);
   assert.equal(await hashSettings(progress), createHash('sha256').update(JSON.stringify(settings)).digest('hex'));
 });
+
+test('refresh consumes only validated settings, never execution or identity', () => {
+  const storage = new Map();
+  globalThis.sessionStorage = {
+    setItem: (key, value) => storage.set(key, value),
+    getItem: key => storage.get(key),
+    removeItem: key => storage.delete(key)
+  };
+  AVSession.saveSettings('abcdefghijklmnop', { version: 12, config: settings });
+  const [[key, raw]] = storage;
+  const record = JSON.parse(raw);
+  assert.deepEqual(AVSession.restoreSettings(), settings);
+  assert.equal(storage.size, 0);
+  for (const alteration of [{ permitted: true }, { configuration: {...settings, speed: 10} },
+    { schemaVersion: 2 }, { sessionId: '' }, { configVersion: 0 }, { savedAt: -1 }]) {
+    storage.set(key, JSON.stringify({...record, ...alteration}));
+    assert.equal(AVSession.restoreSettings(), null);
+    assert.equal(storage.size, 0);
+  }
+  storage.set(key, 'invalid');
+  assert.equal(AVSession.restoreSettings(), null);
+  AVSession.saveSettings('abcdefghijklmnop', { version: 12, config: settings });
+  AVSession.clearSettings();
+  assert.equal(storage.size, 0);
+});

@@ -1,7 +1,7 @@
 (function (global) {
   'use strict';
 
-  const { settingsOf, sameSettings } = global.AVSession;
+  const { settingsOf, sameSettings, restoreSettings, saveSettings, clearSettings } = global.AVSession;
   const AudioEngine = global.BilateralAudioEngine;
   const { HostSyncManager, ClientSyncManager } = global.AVSync;
 
@@ -308,6 +308,9 @@
       stopTargetTheta: 0
     };
 
+    Object.assign(state, restoreSettings());
+    let leavingPage = false;
+
     // DOM Elements
     const canvas = document.getElementById('host-preview-canvas');
     const statusBadge = document.getElementById('patient-status-badge');
@@ -453,9 +456,11 @@
 
     const sync = new HostSyncManager({
       getTheta: () => state.theta,
+      onDesired: saveSettings,
       onStart: beginPlayback,
       onStop: stopPlayback,
       onSessionEnded: () => {
+        if (!leavingPage) clearSettings();
         invitePreview.textContent = 'Oturum kapandı. Yeni oturum oluşturun.';
         copyInviteBtn.disabled = true;
         verification.textContent = '';
@@ -533,7 +538,7 @@
     });
 
     if (networkRetryBtn) {
-      networkRetryBtn.addEventListener('click', () => sync.retryNetwork());
+      listen(networkRetryBtn, 'click', () => sync.retryNetwork());
     }
 
     function refreshInviteUrl() {
@@ -830,11 +835,11 @@
     }
 
     if (stillHereBtn) {
-      stillHereBtn.addEventListener('click', confirmHostPresence);
+      listen(stillHereBtn, 'click', confirmHostPresence);
     }
 
     // Event Listeners
-    copyInviteBtn.addEventListener('click', async () => {
+    listen(copyInviteBtn, 'click', async () => {
       const url = sync.getInviteUrl();
       try {
         await navigator.clipboard.writeText(url);
@@ -854,7 +859,7 @@
       }, 2000);
     });
 
-    newSessionBtn.addEventListener('click', () => {
+    listen(newSessionBtn, 'click', () => {
       if (previewOn) cancelPreview();
       setApplyMode('preview');
       state.passCount = 0;
@@ -863,11 +868,11 @@
       updateControlsUI();
     });
 
-    startStopBtn.addEventListener('click', toggleStartStop);
-    if (applyModePreviewBtn) applyModePreviewBtn.addEventListener('click', () => setApplyMode('preview'));
-    if (applyModeInstantBtn) applyModeInstantBtn.addEventListener('click', () => setApplyMode('instant'));
+    listen(startStopBtn, 'click', toggleStartStop);
+    if (applyModePreviewBtn) listen(applyModePreviewBtn, 'click', () => setApplyMode('preview'));
+    if (applyModeInstantBtn) listen(applyModeInstantBtn, 'click', () => setApplyMode('instant'));
     if (previewToggleBtn) {
-      previewToggleBtn.addEventListener('click', () => {
+      listen(previewToggleBtn, 'click', () => {
         if (previewOn) {
           if (state.status === 'idle') cancelPreviewKeep();
           else cancelPreview();
@@ -875,29 +880,30 @@
       });
     }
     if (previewApplyBtn) {
-      previewApplyBtn.addEventListener('click', () => {
+      listen(previewApplyBtn, 'click', () => {
         if (state.status === 'idle' || !previewDirty()) cancelPreviewKeep();
         else applyPreview();
       });
     }
-    if (previewCancelBtn) previewCancelBtn.addEventListener('click', cancelPreview);
-    if (previewReplayBtn) previewReplayBtn.addEventListener('click', () => {});
+    if (previewCancelBtn) listen(previewCancelBtn, 'click', cancelPreview);
+    if (previewReplayBtn) listen(previewReplayBtn, 'click', () => {});
     // Oturum başlamamışken "Hazır" = ayarları koru, önizlemeyi kapat
     function cancelPreviewKeep() {
       if (!previewOn) return;
       previewOn = false;
       live = null;
       afterPreviewEnds();
+      broadcastUpdate();
     }
 
-    resetCounterBtn.addEventListener('click', () => {
+    listen(resetCounterBtn, 'click', () => {
       state.passCount = 0;
       state.elapsedMs = 0;
       updateControlsUI();
       broadcastUpdate();
     });
 
-    speedSlider.addEventListener('input', () => {
+    listen(speedSlider, 'input', () => {
       beforeSettingChange();
       state.speed = parseFloat(speedSlider.value);
       updateControlsUI();
@@ -905,7 +911,7 @@
     });
 
     speedPresetBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.speed = parseFloat(btn.getAttribute('data-speed'));
         updateControlsUI();
@@ -914,7 +920,7 @@
     });
 
     autoStopBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.autoStopPasses = parseInt(btn.getAttribute('data-passes'), 10);
         updateControlsUI();
@@ -922,14 +928,14 @@
       });
     });
 
-    shapeOrbBtn.addEventListener('click', () => {
+    listen(shapeOrbBtn, 'click', () => {
       beforeSettingChange();
       state.shape = 'orb';
       updateControlsUI();
       broadcastUpdate();
     });
 
-    shapeLineBtn.addEventListener('click', () => {
+    listen(shapeLineBtn, 'click', () => {
       beforeSettingChange();
       state.shape = 'line';
       updateControlsUI();
@@ -937,7 +943,7 @@
     });
 
     colorSwatchBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.color = btn.getAttribute('data-color');
         updateControlsUI();
@@ -946,7 +952,7 @@
     });
 
     soundModeBtns.forEach((btn) => {
-      btn.addEventListener('click', async () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.soundMode = btn.getAttribute('data-sound-mode');
         syncAudioConfig();
@@ -956,7 +962,7 @@
     });
 
     hzBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.hz = parseInt(btn.getAttribute('data-hz'), 10);
         syncAudioConfig();
@@ -974,17 +980,17 @@
       broadcastUpdate();
     };
     if (hzSlider) {
-      hzSlider.addEventListener('input', () => applyCustomHz(posToHz(Number(hzSlider.value))));
+      listen(hzSlider, 'input', () => applyCustomHz(posToHz(Number(hzSlider.value))));
     }
     if (hzInput) {
-      hzInput.addEventListener('change', () => {
+      listen(hzInput, 'change', () => {
         applyCustomHz(Number(hzInput.value));
         hzInput.value = String(state.hz);
       });
     }
 
     pitchBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.pitch = btn.getAttribute('data-pitch');
         syncAudioConfig();
@@ -993,7 +999,7 @@
       });
     });
 
-    hostAudioToggle.addEventListener('click', async () => {
+    listen(hostAudioToggle, 'click', async () => {
       hostMonitorOn = !hostMonitorOn;
       hostAudioToggle.setAttribute('aria-checked', String(hostMonitorOn));
       hostAudioToggle.setAttribute('aria-pressed', String(hostMonitorOn));
@@ -1010,7 +1016,7 @@
       }
     });
 
-    hostVolumeSlider.addEventListener('input', () => {
+    listen(hostVolumeSlider, 'input', () => {
       audio.setVolume(parseFloat(hostVolumeSlider.value));
     });
 
@@ -1030,7 +1036,7 @@
         toggleStartStop();
       }
     }
-    document.addEventListener('keydown', handleKeyDown);
+    listen(document, 'keydown', handleKeyDown);
 
     function checkGuardrails() {
       if (state.status !== 'running') return;
@@ -1233,12 +1239,12 @@
     updateControlsUI();
     rafId = global.requestAnimationFrame(tick);
 
-    return () => {
+    return (pageHide = false) => {
+      leavingPage = pageHide;
       if (rafId) global.cancelAnimationFrame(rafId);
       clearTimeout(previewTimer);
       clearInterval(guardTimer);
       if (noticeTimer) clearTimeout(noticeTimer);
-      document.removeEventListener('keydown', handleKeyDown);
       audio.setEnabled(false);
       sync.destroy({ notifyEnd: true });
     };
@@ -1408,7 +1414,7 @@
       }
     });
 
-    stopBtn.onclick = () => sync.stop();
+    listen(stopBtn, 'click', () => sync.stop());
     welcomeCard.classList.remove('hidden');
     endedCard.classList.add('hidden');
     lockedCard.classList.add('hidden');
@@ -1416,7 +1422,7 @@
     sync.connect();
     global.__avDebug = () => ({ role: 'patient', ...state });
 
-    testLeftBtn.addEventListener('click', async () => {
+    listen(testLeftBtn, 'click', async () => {
       await audio.playChannelTest('left');
       testLeftBtn.textContent = '◄ Sol Çalıyor...';
       setTimeout(() => {
@@ -1424,7 +1430,7 @@
       }, 900);
     });
 
-    testRightBtn.addEventListener('click', async () => {
+    listen(testRightBtn, 'click', async () => {
       await audio.playChannelTest('right');
       testRightBtn.textContent = 'Sağ Çalıyor... ►';
       setTimeout(() => {
@@ -1432,7 +1438,7 @@
       }, 900);
     });
 
-    joinBtn.addEventListener('click', async () => {
+    listen(joinBtn, 'click', async () => {
       await audio.unlock();
       if (!sync.session.open) return;
       audio.setVolume(parseFloat(volumeSlider.value));
@@ -1455,12 +1461,12 @@
       revealControlsAndScheduleHide();
     });
 
-    volumeSlider.addEventListener('input', () => {
+    listen(volumeSlider, 'input', () => {
       audio.setVolume(parseFloat(volumeSlider.value));
       revealControlsAndScheduleHide();
     });
 
-    barTestBtn.addEventListener('click', async () => {
+    listen(barTestBtn, 'click', async () => {
       await audio.playChannelTest('left');
       barTestBtn.textContent = 'Sol ► Sağ...';
       if (!sync.session.open) return;
@@ -1473,7 +1479,7 @@
       revealControlsAndScheduleHide();
     });
 
-    fullscreenBtn.addEventListener('click', async () => {
+    listen(fullscreenBtn, 'click', async () => {
       try {
         if (!document.fullscreenElement) {
           await document.documentElement.requestFullscreen();
@@ -1489,11 +1495,11 @@
     function onFullscreenChange() {
       fullscreenBtn.textContent = document.fullscreenElement ? 'Tam Ekrandan Çık' : 'Tam Ekran';
     }
-    document.addEventListener('fullscreenchange', onFullscreenChange);
+    listen(document, 'fullscreenchange', onFullscreenChange);
 
     // Reveal floating controls on user pointer/touch activity
     ['mousemove', 'pointerdown', 'touchstart'].forEach((evt) => {
-      patientView.addEventListener(evt, revealControlsAndScheduleHide, { passive: true });
+      listen(patientView, evt, revealControlsAndScheduleHide, { passive: true });
     });
 
     // Animation loop
@@ -1547,7 +1553,6 @@
       if (rafId) global.cancelAnimationFrame(rafId);
       clearTimeout(testTimer);
       if (hideControlsTimer) clearTimeout(hideControlsTimer);
-      document.removeEventListener('fullscreenchange', onFullscreenChange);
       audio.setEnabled(false);
       sync.destroy();
     };
@@ -1563,12 +1568,21 @@
 
   let cleanupTooltip = null;
   let cleanupMode = null;
+  let handlers;
+
+  function listen(target, type, callback, options) {
+    target.addEventListener(type, callback, { ...options, signal: handlers.signal });
+  }
+
+  function leaveMode(pageHide) {
+    handlers?.abort();
+    cleanupMode?.(pageHide);
+    cleanupMode = null;
+  }
 
   function boot() {
-    if (cleanupMode) {
-      cleanupMode();
-      cleanupMode = null;
-    }
+    leaveMode(false);
+    handlers = new AbortController();
     if (!cleanupTooltip) {
       cleanupTooltip = initTooltipController();
     }
@@ -1587,4 +1601,8 @@
     boot();
   }
   global.addEventListener('hashchange', boot);
+  global.addEventListener('pagehide', () => leaveMode(true));
+  global.addEventListener('pageshow', event => {
+    if (event.persisted) boot();
+  });
 })(window);

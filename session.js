@@ -100,5 +100,39 @@
     return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   }
 
-  global.AVSession = { Session, timing, settingsOf, sameSettings, validSettings, hashSettings };
+  const storageKey = 'avsync.host.v1';
+
+  function clearSettings() {
+    try { global.sessionStorage.removeItem(storageKey); } catch {}
+  }
+
+  function saveSettings(sessionId, { version, config }) {
+    try {
+      global.sessionStorage.setItem(storageKey, JSON.stringify({
+        schemaVersion: 1, sessionId, configVersion: version, configuration: config, savedAt: Date.now()
+      }));
+    } catch {
+      clearSettings();
+    }
+  }
+
+  // A stored identifier cannot prove that its session is still open. Consume
+  // only the settings, then let the host allocate a new session and version.
+  function restoreSettings() {
+    try {
+      const r = JSON.parse(global.sessionStorage.getItem(storageKey));
+      if (r && Object.keys(r).length === 5 && r.schemaVersion === 1 &&
+          typeof r.sessionId === 'string' && /^[a-z0-9]{16}$/.test(r.sessionId) &&
+          Number.isSafeInteger(r.configVersion) && r.configVersion > 0 &&
+          Number.isSafeInteger(r.savedAt) && r.savedAt > 0 && r.savedAt <= Date.now() &&
+          validSettings(r.configuration)) return r.configuration;
+    } catch {
+      // Storage can be unavailable even when other browser APIs work.
+    } finally {
+      clearSettings();
+    }
+    return null;
+  }
+
+  global.AVSession = { Session, saveSettings, restoreSettings, clearSettings, timing, settingsOf, sameSettings, validSettings, hashSettings };
 })(window);
