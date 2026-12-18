@@ -1242,3 +1242,13 @@ input[type='range'].studio-slider::-moz-range-thumb {
 .seg-btn.active { background: var(--accent, #22c55e); color: hsl(212,35%,6%); font-weight: 700; }
 .seg-btn:not(.active):hover { background: rgba(255,255,255,0.08); }
 .preview-toggle:disabled { opacity: 0.5; cursor: not-allowed; }
+
+#patient-stop-btn {
+  position: fixed;
+  z-index: 25;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  min-height: 44px;
+  color: #fff;
+  background: #a02539;
+}

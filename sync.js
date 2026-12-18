@@ -30,740 +30,689 @@
     return out;
   }
 
-  function generateClientInstanceId() {
-    if (global.crypto && typeof global.crypto.randomUUID === 'function') {
-      return global.crypto.randomUUID();
-    }
-    return 'client-' + generateSessionId(12) + '-' + Date.now().toString(36);
+  const { Session, timing, validSettings, sameSettings, settingsOf, hashSettings } = global.AVSession;
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  const version = n => n === 0 || positive(n);
+  const token = s => typeof s === 'string' && /^[a-z0-9]{32}$/.test(s);
+  const record = p => p && typeof p === 'object' && !Array.isArray(p);
+  const empty = p => Object.keys(p).length === 0;
+  const progress = p => Number.isFinite(p.theta) && p.theta >= 0;
+  const presence = p => typeof p.audioReady === 'boolean' && ['visible', 'hidden'].includes(p.visibility);
+  const rejectionReasons = ['INVALID_CONFIG', 'STALE_VERSION', 'VERSION_CONFLICT', 'APPLY_FAILED'];
+  const applied = p => positive(p.replyTo) && positive(p.appliedVersion) && validSettings(p.appliedConfig);
+  const common = { STOP: p => empty(p) || typeof p.center === 'boolean', SESSION_ENDED: empty };
+  const fromClient = {
+    ...common,
+    CONNECTION_ACK: presence,
+    CONFIG_ACK: applied,
+    CONFIG_NACK: p => positive(p.replyTo) && positive(p.rejectedVersion) &&
+      version(p.appliedVersion) && rejectionReasons.includes(p.reason),
+    CONFIG_REPORT: applied,
+    CLIENT_PONG: p => positive(p.pingId) && version(p.appliedVersion) && presence(p) && progress(p) &&
+      ['running', 'idle', 'stopping'].includes(p.status) &&
+      (p.appliedVersion === 0 ? p.configHash === null :
+        typeof p.configHash === 'string' && /^[a-f0-9]{64}$/.test(p.configHash))
+  };
+  const fromHost = {
+    ...common,
+    CONFIG_UPDATE: p => positive(p.configVersion), // invalid settings receive a NACK
+    CONFIG_REPORT_REQUEST: empty,
+    START: p => positive(p.configVersion) && progress(p),
+    HOST_PING: p => positive(p.pingId) && typeof p.permitted === 'boolean' &&
+      Number.isFinite(p.rtt) && p.rtt >= 0 && p.rtt < timing.loss
+  };
+
+  function close(path) {
+    try { path?.close(); } catch {}
   }
 
-  class HostSyncManager {
-    constructor({ getStateSnapshot, onPatientStatusChange, onNetworkStatusChange }) {
-      this.getStateSnapshot = getStateSnapshot;
-      this.onPatientStatusChange = onPatientStatusChange;
-      this.onNetworkStatusChange = onNetworkStatusChange;
-
-      this.sessionId = null;
-      this.peer = null;
-      this.bc = null;
-      this.activeConn = null;
-
-      this.lockedClientId = null;
-      this.sameBrowserClient = false;
-      this.clientInfo = {
-        connected: false,
-        audioReady: false,
-        visibility: 'visible',
-        transport: null,
-        sameBrowser: false
-      };
-      this.lastSeenAt = 0;
-      this.stateSeq = 0;
-      this.heartbeatTimer = null;
-      this.peerOpenTimer = null;
-      this.rttMs = null;
-      this.patientReport = null;
-      this.destroyed = false;
+  // A path is the actual DataConnection or the local BroadcastChannel.
+  // Discovery may use both. Only the selected path can carry an epoch.
+  class Endpoint {
+    constructor(options, inbound) {
+      this.options = options;
+      this.inbound = inbound;
+      this.check = () => this.checkHealth();
     }
 
-    startNewSession() {
-      this.destroy({ notifyEnd: true });
-      this.destroyed = false;
+    listen() {
+      if (global.BroadcastChannel) {
+        const channel = new global.BroadcastChannel('avsync_' + this.session.id);
+        this.bc = channel;
+        channel.onmessage = e => {
+          if (channel === this.bc) this.receive(e.data, channel);
+        };
+      }
+      global.addEventListener('pageshow', this.check);
+      document.addEventListener('visibilitychange', this.check);
+    }
 
-      this.sessionId = generateSessionId(16);
-      this.lockedClientId = null;
-      this.sameBrowserClient = false;
-      this.activeConn = null;
-      this.stateSeq = 0;
-      this.lastSeenAt = 0;
-      this.rttMs = null;
-      this.clientInfo = {
-        connected: false,
-        audioReady: false,
-        visibility: 'visible',
-        transport: null,
-        sameBrowser: false
+    watch(conn) {
+      const peer = this.peer;
+      conn.on('data', data => {
+        if (peer === this.peer && conn.open) this.receive(data, conn);
+      });
+      const lost = () => {
+        if (conn === this.path) this.suspend();
+        if (conn === this.candidate) this.candidate = null;
       };
+      conn.on('error', lost);
+      conn.on('close', lost);
+    }
 
-      this._emitPatientStatus();
-      this._initBroadcastChannel();
-      this._initPeer();
-      this._startHeartbeat();
+    write(path, message) {
+      try {
+        if (path && path === this.bc) path.postMessage(message);
+        else if (path?.open) path.send(message);
+        else return false;
+        return true;
+      } catch {
+        return false;
+      }
+    }
 
-      return this.sessionId;
+    bootstrap(path, type, clientId, attempt, connectionNonce) {
+      this.write(path, { protocolVersion: 1, sessionId: this.session.id, type,
+        clientId, attempt, connectionNonce });
+    }
+
+    bind(path, nonce) {
+      this.path = path;
+      this.nonce = nonce;
+      this.outgoing = this.incoming = 0;
+    }
+
+    send(type, payload = {}) {
+      if (!this.session.connected) return;
+      const seq = ++this.outgoing;
+      if (this.write(this.path, { protocolVersion: 1, sessionId: this.session.id,
+        clientId: this.clientId, connectionNonce: this.nonce, seq, type, payload })) return seq;
+      this.suspend();
+    }
+
+    receive(msg, path) {
+      if (!this.session.open || !record(msg) || msg.protocolVersion !== 1 ||
+          msg.sessionId !== this.session.id || !token(msg.clientId)) return;
+      if (!this.checkHealth()) return;
+      if (token(msg.attempt)) {
+        this.handshake(msg, path);
+        return;
+      }
+      if (!this.path || path !== this.path || msg.clientId !== this.clientId ||
+          msg.connectionNonce !== this.nonce || !positive(msg.seq) || msg.seq <= this.incoming ||
+          typeof msg.type !== 'string' || !Object.hasOwn(this.inbound, msg.type) ||
+          !record(msg.payload) || !this.inbound[msg.type](msg.payload)) return;
+      if (this.session.connected ? msg.type === 'CONNECTION_ACK' : msg.type !== 'CONNECTION_ACK') return;
+      this.incoming = msg.seq;
+      if (msg.type === 'SESSION_ENDED') this.destroy({ notifyEnd: false });
+      else if (msg.type === 'STOP') this.stop(false, this.inbound !== fromHost || !msg.payload.center);
+      else this.handle(msg.type, msg.payload, msg.seq);
+    }
+
+    checkHealth() {
+      const now = performance.now();
+      if (!this.session.open) return false;
+      if (now >= this.session.reconnectDeadline) {
+        this.destroy();
+        return false;
+      }
+      if (now >= this.session.healthDeadline) {
+        this.suspend();
+        return false;
+      }
+      this.checkConfirmation?.(now);
+      return this.session.open;
+    }
+
+    armDeadline() {
+      clearTimeout(this.deadlineTimer);
+      const deadline = Math.min(this.session.healthDeadline, this.session.reconnectDeadline);
+      if (Number.isFinite(deadline)) {
+        this.deadlineTimer = setTimeout(() => {
+          if (this.checkHealth()) this.armDeadline();
+        }, Math.ceil(deadline - performance.now()));
+      }
+    }
+
+    stop(notify = true, immediate = true) {
+      this.session.stop();
+      this.startPending = false;
+      this.options.onStop(immediate);
+      if (notify && this.session.connected) this.send('STOP', immediate ? {} : { center: true });
+    }
+
+    detach() {
+      const path = this.path;
+      this.path = this.nonce = null;
+      if (path !== this.bc) close(path);
+      close(this.candidate);
+      this.candidate = null;
+      this.stop(false);
+      this.resetConnection();
+    }
+
+    suspend() {
+      if (!this.session.open || this.session.connection === 'DISCONNECTED') return;
+      this.session.suspend();
+      this.detach();
+      if (performance.now() >= this.session.reconnectDeadline) return this.destroy();
+      this.armDeadline();
+      this.disconnected();
+    }
+
+    destroy({ notifyEnd = true } = {}) {
+      if (!this.session?.open) return;
+      if (notifyEnd && this.session.connected) this.send('SESSION_ENDED');
+      if (!this.session.terminate()) return;
+      clearTimeout(this.deadlineTimer);
+      clearTimeout(this.peerTimer);
+      clearInterval(this.interval);
+      global.removeEventListener('pageshow', this.check);
+      document.removeEventListener('visibilitychange', this.check);
+      this.detach();
+      close(this.bc);
+      this.bc = null;
+      const peer = this.peer;
+      this.peer = null;
+      peer?.destroy();
+      this.ended();
+    }
+  }
+
+  class HostSyncManager extends Endpoint {
+    constructor(options) {
+      super(options, fromClient);
+    }
+
+    startNewSession(configuration) {
+      if (!validSettings(configuration)) throw new Error('Geçersiz ayarlar');
+      this.destroy();
+      this.session = new Session(generateSessionId());
+      this.clientId = null;
+      this.resetConnection();
+      this.update(configuration);
+      this.emitStatus();
+      this.listen();
+      this.initPeer();
+      return this.session.id;
     }
 
     getInviteUrl() {
-      const base = global.location.href.split('#')[0];
-      return `${base}#oturum=${this.sessionId}`;
+      return this.session.open ? global.location.href.split('#')[0] + '#oturum=' + this.session.id : '';
     }
 
-    _initBroadcastChannel() {
-      if (typeof global.BroadcastChannel !== 'function') return;
-      this.bc = new global.BroadcastChannel('avsync_' + this.sessionId);
-      this.bc.onmessage = (event) => {
-        if (this.destroyed || !event.data) return;
-        this._handleIncomingMessage(event.data, 'broadcast', null);
-      };
-    }
-
-    getPatientReport() {
-      return this.patientReport;
-    }
-
-    _emitNetwork(status, detail) {
-      if (this.onNetworkStatusChange) {
-        this.onNetworkStatusChange(status, detail);
-      }
-    }
-
-    // Sinyal sunucusuna bağlantıyı aynı oturum kimliğiyle yeniden dener.
     retryNetwork() {
-      if (this.destroyed || !this.sessionId) return;
-      if (this.peerOpenTimer) {
-        clearTimeout(this.peerOpenTimer);
-        this.peerOpenTimer = null;
-      }
-      if (this.peer) {
-        try {
-          this.peer.destroy();
-        } catch (e) {}
-        this.peer = null;
-      }
-      this._initPeer();
+      if (!this.session.open) return;
+      if (this.path && this.path !== this.bc) this.suspend();
+      clearTimeout(this.peerTimer);
+      const peer = this.peer;
+      this.peer = null;
+      peer?.destroy();
+      this.initPeer();
     }
 
-    _initPeer() {
-      if (typeof global.Peer !== 'function') {
-        this._emitNetwork('local-only');
-        return;
-      }
-
-      const peerId = PEER_PREFIX + this.sessionId;
-      this._emitNetwork('connecting');
+    initPeer() {
+      const network = this.options.onNetworkStatusChange;
+      if (!global.Peer) return network('local-only');
+      network('connecting');
       try {
-        this.peer = new global.Peer(peerId, {
-          debug: 0,
-          config: ICE_CONFIG
-        });
-      } catch (err) {
-        this._emitNetwork('local-only');
+        this.peer = new global.Peer(PEER_PREFIX + this.session.id, { debug: 0, config: ICE_CONFIG });
+      } catch {
+        return network('local-only');
+      }
+      const peer = this.peer;
+      this.peerTimer = setTimeout(() => {
+        if (peer === this.peer && !peer.open) network('timeout');
+      }, timing.signaling);
+      peer.on('open', () => {
+        if (peer !== this.peer) return;
+        clearTimeout(this.peerTimer);
+        network('ready');
+      });
+      peer.on('connection', conn => {
+        if (peer !== this.peer) return close(conn);
+        this.watch(conn);
+      });
+      peer.on('disconnected', () => {
+        if (peer !== this.peer || peer.destroyed) return;
+        network('disconnected');
+        try { peer.reconnect(); } catch {}
+      });
+      peer.on('error', err => {
+        if (peer === this.peer) network('error', err.type);
+      });
+    }
+
+    handshake(msg, path) {
+      if (msg.type !== 'CLIENT_HELLO') return;
+      if (this.clientId && this.clientId !== msg.clientId) {
+        this.bootstrap(path, 'SESSION_LOCKED', msg.clientId, msg.attempt);
         return;
       }
+      if (this.session.connected) return;
+      if (!this.path) {
+        this.clientId = msg.clientId;
+        this.attempt = msg.attempt;
+        this.session.connecting();
+        this.bind(path, generateSessionId(32));
+        this.armDeadline();
+      }
+      if (path === this.path && msg.attempt === this.attempt) {
+        this.bootstrap(path, 'HOST_WELCOME', this.clientId, this.attempt, this.nonce);
+      }
+    }
 
-      this.peerOpenTimer = setTimeout(() => {
-        this.peerOpenTimer = null;
-        if (!this.destroyed && this.peer && !this.peer.open) {
-          this._emitNetwork('timeout');
-        }
-      }, 12000);
+    handle(type, payload) {
+      switch (type) {
+        case 'CONNECTION_ACK':
+          if (!this.session.connectedAt(performance.now())) return;
+          this.audioReady = payload.audioReady;
+          this.interval = setInterval(() => this.ping(), timing.heartbeat);
+          this.flush();
+          this.emitStatus();
+          break;
+        case 'CONFIG_ACK':
+        case 'CONFIG_NACK':
+        case 'CONFIG_REPORT':
+          this.verifyReply(type, payload);
+          break;
+        case 'CLIENT_PONG':
+          this.pong(payload);
+          break;
+      }
+    }
 
-      this.peer.on('open', () => {
-        if (this.destroyed) return;
-        if (this.peerOpenTimer) {
-          clearTimeout(this.peerOpenTimer);
-          this.peerOpenTimer = null;
-        }
-        this._emitNetwork('ready');
-      });
-
-      this.peer.on('connection', (conn) => {
-        if (this.destroyed) {
-          try {
-            conn.close();
-          } catch (e) {}
-          return;
-        }
-
-        conn.on('data', (data) => {
-          if (this.destroyed || !data) return;
-          this._handleIncomingMessage(data, 'webrtc', conn);
-        });
-
-        conn.on('close', () => {
-          if (this.activeConn === conn) {
-            this.activeConn = null;
-            // Allow brief grace if BroadcastChannel is also active on same PC
-            setTimeout(() => {
-              if (!this.destroyed && !this.activeConn && Date.now() - this.lastSeenAt > 3500) {
-                this._releaseClientLock();
-              }
-            }, 3600);
-          }
-        });
-
-        conn.on('error', () => {
-          if (this.activeConn === conn) {
-            this.activeConn = null;
-          }
-        });
-      });
-
-      this.peer.on('disconnected', () => {
-        if (!this.destroyed && this.peer && !this.peer.destroyed) {
-          this._emitNetwork('disconnected');
-          try {
-            this.peer.reconnect();
-          } catch (e) {}
-        }
-      });
-
-      this.peer.on('error', (err) => {
-        if (this.destroyed) return;
-        this._emitNetwork('error', err && err.type ? err.type : 'unknown');
+    emitStatus() {
+      this.options.onPatientStatusChange({
+        connected: this.session.connected,
+        sameBrowser: !!this.path && this.path === this.bc,
+        audioReady: this.audioReady,
+        rttMs: this.rttMs === null ? null : Math.round(this.rttMs)
       });
     }
 
-    _handleIncomingMessage(msg, transport, conn) {
-      if (!msg || typeof msg !== 'object') return;
-      const clientId = msg.clientInstanceId;
+    resetConnection() {
+      clearInterval(this.interval);
+      clearTimeout(this.flushTimer);
+      clearTimeout(this.confirmTimer);
+      this.patientReport = this.rttMs = null;
+      this.audioReady = false;
+      this.pings = new Map();
+      this.rejected = this.sent = this.confirmed = this.pending = null;
+      this.reportRequest = null;
+      this.confirmBy = Infinity;
+      this.lastSentAt = -Infinity;
+    }
 
-      if (msg.type === 'CLIENT_HELLO') {
-        if (!clientId) return;
+    disconnected() {
+      this.emitStatus();
+    }
 
-        // Enforce 1-patient auto-lock
-        if (this.lockedClientId !== null && this.lockedClientId !== clientId) {
-          const lockedPayload = {
-            type: 'SESSION_LOCKED',
-            targetClientId: clientId
-          };
-          this._replyTo(lockedPayload, transport, conn);
-          if (conn && conn !== this.activeConn) {
-            setTimeout(() => {
-              try {
-                if (conn.open) conn.close();
-              } catch (e) {}
-            }, 180);
-          }
-          return;
-        }
+    ended() {
+      this.desired = null;
+      this.emitStatus();
+      this.options.onSessionEnded();
+    }
 
-        // Accept & lock this client
-        this.lockedClientId = clientId;
-        this.lastSeenAt = Date.now();
-        if (transport === 'broadcast') {
-          this.sameBrowserClient = true;
-        }
-        if (conn) {
-          this.activeConn = conn;
-        }
-        this.clientInfo = {
-          connected: true,
-          audioReady: Boolean(msg.audioReady),
-          visibility: msg.visibility || 'visible',
-          transport: this.activeConn ? 'webrtc' : transport,
-          sameBrowser: this.sameBrowserClient
-        };
-        this._emitPatientStatus();
+    update(config) {
+      if (!this.session.open || !validSettings(config)) return false;
+      if (!this.desired || !sameSettings(this.desired.config, config)) {
+        this.desired = { version: (this.desired?.version || 0) + 1, config: settingsOf(config) };
+        this.options.onDesired?.(this.session.id, this.desired);
+      }
+      this.flush();
+      return true;
+    }
 
-        this.stateSeq += 1;
-        const welcomePayload = {
-          type: 'HOST_WELCOME',
-          targetClientId: clientId,
-          seq: this.stateSeq,
-          state: this.getStateSnapshot()
-        };
-        this._replyTo(welcomePayload, transport, conn);
+    flush() {
+      if (!this.session.connected || this.confirmBy !== Infinity || this.pending || this.reportRequest ||
+          this.sent?.version === this.desired.version) return;
+      const delay = this.lastSentAt + timing.transmission - performance.now();
+      clearTimeout(this.flushTimer);
+      this.options.onVerification('pending');
+      if (delay > 0) {
+        this.flushTimer = setTimeout(() => this.flush(), Math.ceil(delay));
         return;
       }
-
-      // Ignore non-locked client messages
-      if (!clientId || clientId !== this.lockedClientId) return;
-
-      if (msg.type === 'CLIENT_STATUS' || msg.type === 'CLIENT_PONG') {
-        this.lastSeenAt = Date.now();
-        if (msg.type === 'CLIENT_PONG' && typeof msg.theta === 'number') {
-          this.patientReport = { theta: msg.theta, status: msg.playStatus || 'idle', at: Date.now() };
-        }
-        if (msg.type === 'CLIENT_PONG' && typeof msg.hostSentAt === 'number') {
-          const sample = Date.now() - msg.hostSentAt;
-          if (sample >= 0 && sample < 10000) {
-            this.rttMs = this.rttMs === null ? sample : this.rttMs * 0.7 + sample * 0.3;
-          }
-        }
-        if (transport === 'broadcast') {
-          this.sameBrowserClient = true;
-        }
-        if (conn) this.activeConn = conn;
-        this.clientInfo = {
-          connected: true,
-          audioReady: Boolean(msg.audioReady),
-          visibility: msg.visibility || 'visible',
-          transport: this.activeConn ? 'webrtc' : transport,
-          sameBrowser: this.sameBrowserClient
-        };
-        this._emitPatientStatus();
-      } else if (msg.type === 'CLIENT_BYE') {
-        this._releaseClientLock();
-      }
+      this.lastSentAt = performance.now();
+      const { version, config } = this.desired;
+      const seq = this.send('CONFIG_UPDATE', { configVersion: version, configuration: config });
+      if (!seq) return;
+      const snapshot = { version, config, seq };
+      this.sent = this.pending = snapshot;
+      // A digest belongs to this immutable snapshot, never to a mutable version counter.
+      hashSettings(config).then(hash => { snapshot.hash = hash; }).catch(() => {});
+      this.awaitVerification();
     }
 
-    _replyTo(payload, transport, conn) {
-      if (transport === 'webrtc' && conn && conn.open) {
-        try {
-          conn.send(payload);
-        } catch (e) {}
-      } else if (this.bc) {
-        try {
-          this.bc.postMessage(payload);
-        } catch (e) {}
-      }
-    }
-
-    _sendToLockedClient(payload) {
-      if (this.activeConn && this.activeConn.open) {
-        try {
-          this.activeConn.send(payload);
-        } catch (e) {}
-      }
-      if (this.bc) {
-        try {
-          this.bc.postMessage(payload);
-        } catch (e) {}
-      }
-    }
-
-    broadcastState(stateSnapshot) {
-      this.stateSeq += 1;
-      if (!this.lockedClientId) return;
-      this._sendToLockedClient({
-        type: 'STATE_SYNC',
-        targetClientId: this.lockedClientId,
-        seq: this.stateSeq,
-        state: stateSnapshot
-      });
-    }
-
-    _startHeartbeat() {
-      if (this.heartbeatTimer) {
-        clearInterval(this.heartbeatTimer);
-      }
-      this.heartbeatTimer = setInterval(() => {
-        if (this.destroyed || !this.lockedClientId) return;
-
-        if (Date.now() - this.lastSeenAt > 10500) {
-          this._releaseClientLock();
-          return;
-        }
-
-        this._sendToLockedClient({
-          type: 'HOST_PING',
-          targetClientId: this.lockedClientId,
-          seq: this.stateSeq,
-          hostSentAt: Date.now(),
-          rtt: this.rttMs,
-          state: this.getStateSnapshot()
-        });
-      }, 1200);
-    }
-
-    _releaseClientLock() {
-      this.lockedClientId = null;
-      this.patientReport = null;
-      this.sameBrowserClient = false;
-      if (this.activeConn) {
-        try {
-          this.activeConn.close();
-        } catch (e) {}
-        this.activeConn = null;
-      }
-      this.clientInfo = {
-        connected: false,
-        audioReady: false,
-        visibility: 'visible',
-        transport: null,
-        sameBrowser: false
+    awaitVerification() {
+      if (this.confirmBy !== Infinity) return;
+      this.confirmBy = performance.now() + timing.confirmation;
+      const expire = () => {
+        if (!Number.isFinite(this.confirmBy)) return;
+        const now = performance.now();
+        if (now < this.confirmBy) {
+          this.confirmTimer = setTimeout(expire, Math.ceil(this.confirmBy - now));
+        } else this.checkConfirmation(now);
       };
-      this._emitPatientStatus();
+      this.confirmTimer = setTimeout(expire, timing.confirmation);
     }
 
-    _emitPatientStatus() {
-      if (this.onPatientStatusChange) {
-        this.onPatientStatusChange({
-          ...this.clientInfo,
-          rttMs: this.rttMs === null ? null : Math.round(this.rttMs)
-        });
+    checkConfirmation(now) {
+      if (!Number.isFinite(this.confirmBy) || now < this.confirmBy) return;
+      this.confirmBy = -Infinity;
+      this.stop();
+      this.options.onVerification('timeout');
+      this.askForReport();
+    }
+
+    askForReport() {
+      if (this.reportRequest || !this.session.connected) return;
+      this.reportRequest = this.send('CONFIG_REPORT_REQUEST');
+      if (!this.reportRequest) return;
+      this.awaitVerification();
+      if (this.confirmBy !== -Infinity) this.options.onVerification('pending');
+    }
+
+    verifyReply(type, p) {
+      const report = type === 'CONFIG_REPORT';
+      if (p.replyTo !== (report ? this.reportRequest : this.pending?.seq)) return;
+      if (type === 'CONFIG_NACK') {
+        if (p.rejectedVersion !== this.pending.version) return;
+        this.startPending = false;
+        this.rejected = this.pending;
+        this.options.onVerification('rejected', p.reason);
+        if (this.confirmed && this.confirmed.version === p.appliedVersion) {
+          this.resolve(this.confirmed, true);
+        } else if (!this.confirmed && !p.appliedVersion) {
+          this.resolve(null, true);
+        } else {
+          this.askForReport();
+        }
+        return;
+      }
+      const expected = this.pending || this.confirmed;
+      if (report) this.reportRequest = null;
+      if (expected && p.appliedVersion === expected.version && sameSettings(p.appliedConfig, expected.config)) {
+        this.resolve(expected);
+      } else if (!report) {
+        this.askForReport();
       }
     }
 
-    destroy({ notifyEnd = false } = {}) {
-      this.destroyed = true;
-      if (notifyEnd && this.sessionId) {
-        this._sendToLockedClient({
-          type: 'SESSION_ENDED',
-          targetClientId: this.lockedClientId
-        });
-      }
+    resolve(snapshot, rejected = false) {
+      clearTimeout(this.confirmTimer);
+      this.confirmBy = Infinity;
+      this.pending = this.reportRequest = null;
+      this.confirmed = snapshot;
+      if (!rejected) this.options.onVerification('confirmed', snapshot.config);
+      this.flush();
+      if (this.startPending) this.tryStart();
+    }
 
-      if (this.heartbeatTimer) {
-        clearInterval(this.heartbeatTimer);
-        this.heartbeatTimer = null;
-      }
-      if (this.peerOpenTimer) {
-        clearTimeout(this.peerOpenTimer);
-        this.peerOpenTimer = null;
-      }
+    ping() {
+      if (!this.checkHealth() || !this.session.connected) return;
+      const pingId = this.outgoing + 1;
+      const now = performance.now();
+      this.pings.set(pingId, now);
+      for (const [id, at] of this.pings) if (now - at >= timing.loss) this.pings.delete(id);
+      this.send('HOST_PING', { pingId, permitted: this.session.permitted, rtt: this.rttMs || 0 });
+    }
 
-      if (this.activeConn) {
-        try {
-          this.activeConn.close();
-        } catch (e) {}
-        this.activeConn = null;
+    pong(p) {
+      const now = performance.now();
+      const sample = now - this.pings.get(p.pingId);
+      if (!this.pings.delete(p.pingId) || sample >= timing.loss) return;
+      this.session.heartbeat(now);
+      this.rttMs = this.rttMs === null ? sample : this.rttMs * 0.7 + sample * 0.3;
+      if (this.session.permitted && p.pingId > this.startSeq) {
+        this.patientReport = { theta: p.theta, status: p.status, at: now };
+        if (p.status !== 'running') this.stop(false);
       }
+      this.audioReady = p.audioReady;
+      this.emitStatus();
 
-      if (this.bc) {
-        try {
-          this.bc.close();
-        } catch (e) {}
-        this.bc = null;
+      const expected = this.pending || this.confirmed;
+      if (!expected || p.pingId < expected.seq) return;
+      if (p.appliedVersion !== expected.version || !expected.hash || p.configHash !== expected.hash) {
+        this.askForReport();
+      } else if (this.confirmBy !== Infinity) {
+        this.resolve(expected);
       }
+    }
 
-      if (this.peer) {
-        try {
-          this.peer.destroy();
-        } catch (e) {}
-        this.peer = null;
+    start(config) {
+      if (!this.checkHealth() || !this.session.connected || this.session.permitted ||
+          this.confirmBy === -Infinity || !this.update(config)) return;
+      if (!this.pending && this.sent === this.rejected && this.sent?.version === this.desired.version) {
+        // A fresh therapist action may retry the same values after an explicit NACK.
+        this.desired = { ...this.desired, version: this.desired.version + 1 };
+        this.options.onDesired?.(this.session.id, this.desired);
+        this.flush();
       }
+      this.startPending = true;
+      this.tryStart();
+    }
+
+    tryStart() {
+      if (this.confirmBy !== Infinity || this.pending || this.reportRequest || this.confirmed?.version !== this.desired.version) return;
+      this.startPending = false;
+      if (!this.session.start()) return;
+      this.patientReport = null;
+      const theta = this.options.getTheta();
+      this.startSeq = this.send('START', { configVersion: this.confirmed.version, theta });
+      if (this.startSeq) this.options.onStart();
     }
   }
 
-  class ClientSyncManager {
-    constructor({ sessionId, onStateUpdate, onConnectionStatus, onLocked, onSessionEnded, getLocalProgress }) {
-      this.getLocalProgress = getLocalProgress;
-      this.sessionId = sessionId;
-      this.clientInstanceId = generateClientInstanceId();
-      this.onStateUpdate = onStateUpdate;
-      this.onConnectionStatus = onConnectionStatus;
-      this.onLocked = onLocked;
-      this.onSessionEnded = onSessionEnded;
-
-      this.peer = null;
-      this.conn = null;
-      this.bc = null;
+  class ClientSyncManager extends Endpoint {
+    constructor(options) {
+      super(options, fromHost);
+      this.session = new Session(options.sessionId);
+      this.clientId = generateSessionId(32);
       this.audioReady = false;
-      this.lastAppliedSeq = 0;
-      this.isLockedOut = false;
-      this.isConnected = false;
-      this.helloTimer = null;
-      this.peerRetryTimer = null;
-      this.destroyed = false;
+      this.applied = null;
       this.oneWayMs = 0;
-      this.lastHostMsgAt = 0;
-      this.connectStartedAt = 0;
-      this.timeoutReported = false;
-      this.boundUnload = () => this._sendBye();
     }
 
     connect() {
-      this.destroyed = false;
-      this.connectStartedAt = Date.now();
-      this.timeoutReported = false;
-      this._emitConnectionStatus('connecting');
+      if (!this.session.open) return this.ended();
+      if (this.session.connection !== 'WAITING') return;
+      this.listen();
+      this.connectStarted = performance.now();
+      this.disconnected();
+    }
 
-      this._initBroadcastChannel();
-      this._initPeer();
-
-      // Send immediate HELLO over BroadcastChannel and retry while connecting
-      this._sendHello();
-      this.helloTimer = setInterval(() => {
-        if (this.destroyed || this.isLockedOut) return;
-        if (!this.isConnected) {
-          this._sendHello();
-          if (!this.timeoutReported && Date.now() - this.connectStartedAt > 15000) {
-            this.timeoutReported = true;
-            this._emitConnectionStatus('timeout', this.lastError || null);
-          }
-        } else if (this.lastHostMsgAt && Date.now() - this.lastHostMsgAt > 8000) {
-          // Yönetici sinyali kesildi: yeniden bağlanıyor durumuna geç
-          this.isConnected = false;
-          this.connectStartedAt = Date.now();
-          this.timeoutReported = false;
-          this._emitConnectionStatus('connecting');
-          this._schedulePeerRetry();
+    disconnected() {
+      this.options.onConnectionStatus('connecting');
+      this.attempt = generateSessionId(32);
+      this.session.connecting(timing.signaling);
+      this.armDeadline();
+      this.discover();
+      this.interval = setInterval(() => {
+        if (!this.checkHealth() || this.session.connected) return;
+        if (performance.now() - this.connectStarted >= timing.connectionNotice) {
+          this.options.onConnectionStatus('timeout', this.lastError);
         }
-      }, 1100);
-
-      global.addEventListener('beforeunload', this.boundUnload);
-      global.addEventListener('pagehide', this.boundUnload);
+        this.discover();
+      }, timing.heartbeat);
     }
 
-    _initBroadcastChannel() {
-      if (typeof global.BroadcastChannel !== 'function') return;
-      this.bc = new global.BroadcastChannel('avsync_' + this.sessionId);
-      this.bc.onmessage = (event) => {
-        if (this.destroyed || !event.data) return;
-        this._handleHostMessage(event.data);
-      };
+    discover() {
+      if (this.bc) this.hello(this.bc);
+      if (this.candidate?.open) this.hello(this.candidate);
+      else if (!this.candidate && !this.peerTimer && global.Peer) {
+        // Give a same-browser session first opportunity to claim the handshake.
+        this.peerTimer = setTimeout(() => {
+          this.peerTimer = null;
+          if (!this.session.open || this.session.connected) return;
+          this.openPeer();
+        }, this.bc ? timing.retry : 0);
+      }
     }
 
-    _initPeer() {
-      if (typeof global.Peer !== 'function') return;
-
-      try {
-        this.peer = new global.Peer({
-          debug: 0,
-          config: ICE_CONFIG
-        });
-      } catch (err) {
+    openPeer() {
+      if (this.peer?.open) return this.dial();
+      if (this.peer && !this.peer.destroyed) {
+        if (this.peer.disconnected) {
+          try { this.peer.reconnect(); } catch {}
+        }
         return;
       }
-
-      this.peer.on('open', () => {
-        if (this.destroyed || this.isLockedOut) return;
-        this._openPeerDataConnection();
+      try {
+        this.peer = new global.Peer({ debug: 0, config: ICE_CONFIG });
+      } catch {
+        return;
+      }
+      const peer = this.peer;
+      peer.on('open', () => {
+        if (peer === this.peer && !this.session.connected) this.dial();
       });
-
-      this.peer.on('disconnected', () => {
-        if (this.destroyed || !this.peer || this.peer.destroyed) return;
-        try {
-          this.peer.reconnect();
-        } catch (e) {}
+      peer.on('error', err => {
+        if (peer !== this.peer) return;
+        this.lastError = err.type;
+        if (!this.session.connected) {
+          close(this.candidate);
+          this.candidate = null;
+        }
       });
-
-      this.peer.on('error', (err) => {
-        this.lastError = err && err.type ? err.type : 'unknown';
-        if (this.destroyed || this.isLockedOut || this.isConnected) return;
-        this._schedulePeerRetry();
+      peer.on('disconnected', () => {
+        if (peer === this.peer && !peer.destroyed) {
+          try { peer.reconnect(); } catch {}
+        }
       });
     }
 
-    _openPeerDataConnection() {
-      if (this.destroyed || this.isLockedOut || !this.peer || this.peer.destroyed) return;
-      if (this.conn && this.conn.open) return;
-
+    dial() {
+      if (this.candidate || !this.session.open) return;
       try {
-        const conn = this.peer.connect(PEER_PREFIX + this.sessionId, {
-          reliable: true
-        });
-        this.conn = conn;
-
+        const conn = this.peer.connect(PEER_PREFIX + this.session.id, { reliable: true });
+        this.candidate = conn;
+        this.watch(conn);
         conn.on('open', () => {
-          if (this.destroyed || this.isLockedOut) {
-            try {
-              conn.close();
-            } catch (e) {}
-            return;
-          }
-          this._sendHello(conn);
+          if (conn !== this.candidate || this.session.connected) return close(conn);
+          this.hello(conn);
         });
-
-        conn.on('data', (data) => {
-          if (this.destroyed || !data) return;
-          this._handleHostMessage(data);
-        });
-
-        conn.on('close', () => {
-          if (this.conn === conn) {
-            this.conn = null;
-            if (!this.isLockedOut && !this.destroyed) {
-              // Keep connected if BroadcastChannel is responding, otherwise mark reconnecting
-              if (!this.bc) {
-                this.isConnected = false;
-                this._emitConnectionStatus('connecting');
-              }
-              this._schedulePeerRetry();
-            }
-          }
-        });
-
-        conn.on('error', () => {
-          if (this.conn === conn) {
-            this.conn = null;
-          }
-          this._schedulePeerRetry();
-        });
-      } catch (err) {
-        this._schedulePeerRetry();
+      } catch {
+        this.candidate = null;
       }
     }
 
-    _schedulePeerRetry() {
-      if (this.destroyed || this.isLockedOut || this.peerRetryTimer) return;
-      this.peerRetryTimer = setTimeout(() => {
-        this.peerRetryTimer = null;
-        if (this.destroyed || this.isLockedOut || (this.conn && this.conn.open)) return;
-        if (!this.peer || this.peer.destroyed) {
-          this.peer = null;
-          this._initPeer();
-        } else if (this.peer.disconnected) {
-          try {
-            this.peer.reconnect();
-          } catch (e) {}
-          this._schedulePeerRetry();
-        } else if (this.peer.open) {
-          this._openPeerDataConnection();
-        }
-      }, 2600);
+    hello(path) {
+      this.bootstrap(path, 'CLIENT_HELLO', this.clientId, this.attempt);
     }
 
-    _sendHello(specificConn = null) {
-      if (this.destroyed || this.isLockedOut) return;
-      const payload = {
-        type: 'CLIENT_HELLO',
-        clientInstanceId: this.clientInstanceId,
-        audioReady: this.audioReady,
-        visibility: document.visibilityState || 'visible'
-      };
-      if (specificConn && specificConn.open) {
-        try {
-          specificConn.send(payload);
-        } catch (e) {}
-      } else {
-        this._sendToHost(payload);
-      }
+    presence() {
+      return { audioReady: this.audioReady, visibility: document.visibilityState || 'visible' };
     }
 
-    _sendToHost(payload) {
-      if (this.conn && this.conn.open) {
-        try {
-          this.conn.send(payload);
-        } catch (e) {}
-      }
-      if (this.bc) {
-        try {
-          this.bc.postMessage(payload);
-        } catch (e) {}
-      }
-    }
-
-    _handleHostMessage(msg) {
-      if (!msg || typeof msg !== 'object') return;
-      if (msg.targetClientId && msg.targetClientId !== this.clientInstanceId) {
-        return;
-      }
-
+    handshake(msg, path) {
+      if (this.session.connected || msg.clientId !== this.clientId || msg.attempt !== this.attempt ||
+          (path !== this.bc && path !== this.candidate)) return;
       if (msg.type === 'SESSION_LOCKED') {
-        this.isLockedOut = true;
-        this.isConnected = false;
-        this._emitConnectionStatus('locked');
-        if (this.onLocked) this.onLocked();
-        return;
+        this.locked = true;
+        return this.destroy({ notifyEnd: false });
       }
+      if (msg.type !== 'HOST_WELCOME' || !token(msg.connectionNonce) ||
+          !this.session.connectedAt(performance.now())) return;
+      clearInterval(this.interval);
+      clearTimeout(this.peerTimer);
+      this.peerTimer = null;
+      if (this.candidate !== path) close(this.candidate);
+      this.candidate = null;
+      this.bind(path, msg.connectionNonce);
+      this.epochApplied = false;
+      if (this.send('CONNECTION_ACK', this.presence())) this.options.onConnectionStatus('connected');
+    }
 
-      if (this.isLockedOut) return;
-      this.lastHostMsgAt = Date.now();
-      if (typeof msg.rtt === 'number' && msg.rtt >= 0 && msg.rtt < 10000) {
-        this.oneWayMs = msg.rtt / 2;
-      }
+    resetConnection() {
+      clearInterval(this.interval);
+      clearTimeout(this.peerTimer);
+      this.peerTimer = null;
+      this.oneWayMs = 0;
+      if (this.epochApplied) this.connectStarted = performance.now();
+      this.epochApplied = false;
+    }
 
-      if (msg.type === 'SESSION_ENDED') {
-        this.isConnected = false;
-        this._emitConnectionStatus('ended');
-        if (this.onSessionEnded) this.onSessionEnded();
-        return;
-      }
+    ended() {
+      this.applied = null;
+      this.options.onConnectionStatus(this.locked ? 'locked' : 'ended');
+      if (this.locked) this.options.onLocked();
+      else this.options.onSessionEnded();
+    }
 
-      if (msg.type === 'HOST_WELCOME' || msg.type === 'STATE_SYNC') {
-        if (!this.isConnected) {
-          this.isConnected = true;
-          this._emitConnectionStatus('connected');
-        }
-        if (typeof msg.seq === 'number' && msg.seq > this.lastAppliedSeq) {
-          this.lastAppliedSeq = msg.seq;
-          if (msg.state && this.onStateUpdate) {
-            this.onStateUpdate(msg.state, { oneWayMs: this.oneWayMs });
-          }
-        }
-        return;
-      }
-
-      if (msg.type === 'HOST_PING') {
-        if (!this.isConnected) {
-          this.isConnected = true;
-          this._emitConnectionStatus('connected');
-        }
-        if (typeof msg.seq === 'number' && msg.seq > this.lastAppliedSeq) {
-          this.lastAppliedSeq = msg.seq;
-          if (msg.state && this.onStateUpdate) {
-            this.onStateUpdate(msg.state, { oneWayMs: this.oneWayMs });
-          }
-        }
-        this._sendToHost({
-          type: 'CLIENT_PONG',
-          hostSentAt: msg.hostSentAt,
-          ...(this.getLocalProgress ? this._progressFields() : {}),
-          clientInstanceId: this.clientInstanceId,
-          audioReady: this.audioReady,
-          visibility: document.visibilityState || 'visible'
-        });
+    handle(type, p, seq) {
+      switch (type) {
+        case 'CONFIG_UPDATE':
+          this.apply(p, seq);
+          break;
+        case 'CONFIG_REPORT_REQUEST':
+          if (this.applied) this.report('CONFIG_REPORT', seq);
+          break;
+        case 'START':
+          if (!this.session.permitted && this.epochApplied && p.configVersion === this.applied.version &&
+              this.session.start()) this.options.onStart(p.theta, this.oneWayMs);
+          break;
+        case 'HOST_PING':
+          this.session.heartbeat(performance.now());
+          this.oneWayMs = p.rtt / 2;
+          if (!p.permitted && this.session.permitted) this.stop(false);
+          this.replyToPing(p.pingId);
+          break;
       }
     }
 
-    _progressFields() {
+    apply({ configVersion, configuration }, seq) {
+      const previous = this.applied;
+      const nack = reason => this.send('CONFIG_NACK', { replyTo: seq, rejectedVersion: configVersion,
+        appliedVersion: previous?.version || 0, reason });
+      if (!validSettings(configuration)) return nack('INVALID_CONFIG');
+      if (previous && configVersion < previous.version) return nack('STALE_VERSION');
+      if (previous && configVersion === previous.version) {
+        if (!sameSettings(previous.config, configuration)) return nack('VERSION_CONFLICT');
+      } else {
+        let config;
+        try {
+          config = this.options.applySettings(settingsOf(configuration));
+          if (!validSettings(config) || !sameSettings(config, configuration)) return nack('APPLY_FAILED');
+        } catch {
+          return nack('APPLY_FAILED');
+        }
+        this.applied = { version: configVersion, config, digest: hashSettings(config) };
+      }
+      this.epochApplied = true;
+      this.report('CONFIG_ACK', seq);
+    }
+
+    // Never block STOP or connection health behind an asynchronous digest.
+    async report(type, replyTo) {
+      const snapshot = this.applied;
+      const nonce = this.nonce;
       try {
-        const p = this.getLocalProgress();
-        return p ? { theta: p.theta, playStatus: p.status } : {};
-      } catch (e) {
-        return {};
+        await snapshot.digest;
+      } catch {
+        if (nonce === this.nonce && snapshot === this.applied) this.suspend();
+        return;
+      }
+      if (nonce === this.nonce && snapshot === this.applied && this.checkHealth()) {
+        this.send(type, { replyTo, appliedVersion: snapshot.version, appliedConfig: snapshot.config });
       }
     }
 
-    updateClientStatus({ audioReady }) {
-      if (typeof audioReady === 'boolean') {
-        this.audioReady = audioReady;
+    async replyToPing(pingId) {
+      const snapshot = this.applied;
+      const nonce = this.nonce;
+      let configHash;
+      try {
+        configHash = snapshot ? await snapshot.digest : null;
+      } catch {
+        return;
       }
-      if (this.isLockedOut || this.destroyed) return;
-      this._sendToHost({
-        type: 'CLIENT_STATUS',
-        clientInstanceId: this.clientInstanceId,
-        audioReady: this.audioReady,
-        visibility: document.visibilityState || 'visible'
-      });
-    }
-
-    _sendBye() {
-      if (this.isLockedOut || !this.isConnected) return;
-      this._sendToHost({
-        type: 'CLIENT_BYE',
-        clientInstanceId: this.clientInstanceId
-      });
-    }
-
-    _emitConnectionStatus(status, detail) {
-      if (this.onConnectionStatus) {
-        this.onConnectionStatus(status, detail);
-      }
-    }
-
-    destroy() {
-      this.destroyed = true;
-      this._sendBye();
-
-      global.removeEventListener('beforeunload', this.boundUnload);
-      global.removeEventListener('pagehide', this.boundUnload);
-
-      if (this.helloTimer) {
-        clearInterval(this.helloTimer);
-        this.helloTimer = null;
-      }
-      if (this.peerRetryTimer) {
-        clearTimeout(this.peerRetryTimer);
-        this.peerRetryTimer = null;
-      }
-      if (this.conn) {
-        try {
-          this.conn.close();
-        } catch (e) {}
-        this.conn = null;
-      }
-      if (this.bc) {
-        try {
-          this.bc.close();
-        } catch (e) {}
-        this.bc = null;
-      }
-      if (this.peer) {
-        try {
-          this.peer.destroy();
-        } catch (e) {}
-        this.peer = null;
-      }
+      if (nonce !== this.nonce || snapshot !== this.applied || !this.checkHealth()) return;
+      this.send('CLIENT_PONG', { pingId, appliedVersion: snapshot?.version || 0, configHash,
+        ...this.presence(), ...this.options.getLocalProgress() });
     }
   }
 
-  global.AVSync = {
-    generateSessionId,
-    HostSyncManager,
-    ClientSyncManager
-  };
+  global.AVSync = { generateSessionId, HostSyncManager, ClientSyncManager };
 })(window);

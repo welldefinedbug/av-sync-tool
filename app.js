@@ -1,6 +1,7 @@
 (function (global) {
   'use strict';
 
+  const { settingsOf, sameSettings, restoreSettings, saveSettings, clearSettings } = global.AVSession;
   const AudioEngine = global.BilateralAudioEngine;
   const { HostSyncManager, ClientSyncManager } = global.AVSync;
 
@@ -14,6 +15,7 @@
     try {
       if (!('wakeLock' in navigator) || wakeLockSentinel) return;
       wakeLockSentinel = await navigator.wakeLock.request('screen');
+      if (!wakeLockWanted) return releaseWakeLock();
       wakeLockSentinel.addEventListener('release', () => {
         wakeLockSentinel = null;
       });
@@ -306,6 +308,9 @@
       stopTargetTheta: 0
     };
 
+    Object.assign(state, restoreSettings());
+    let leavingPage = false;
+
     // DOM Elements
     const canvas = document.getElementById('host-preview-canvas');
     const statusBadge = document.getElementById('patient-status-badge');
@@ -376,7 +381,6 @@
     let hostMonitorOn = false;
 
     // Önizleme: ayarlar yalnızca bu bilgisayarda denenir, "Uygula" ile katılımcıya gider.
-    const SETTING_KEYS = ['speed', 'autoStopPasses', 'shape', 'color', 'soundMode', 'hz', 'pitch'];
     let previewOn = false;
     let live = null;
     let pvTheta = 0;
@@ -387,24 +391,23 @@
     let pvWasDual = false;
     let pvPlaying = false;
     let pvRunMs = 0;
+    let previewStartedAt = 0;
     let pvCooldownUntil = 0;
     let pvLabelShown = '';
-    const settingsOf = (src) => {
-      const o = {};
-      SETTING_KEYS.forEach((k) => {
-        o[k] = src[k];
-      });
-      return o;
-    };
     // Katılımcıda geçerli (canlı) ayarlar
-    const L = () => (previewOn && live ? live : state);
-    const previewDirty = () => previewOn && SETTING_KEYS.some((k) => state[k] !== live[k]);
+    const L = () => sync.confirmed?.config || (previewOn && live ? live : state);
+    const verification = document.getElementById('config-status');
+    let verified = false;
+    const previewDirty = () => previewOn && !sameSettings(state, live);
     let patientState = {
       connected: false,
       audioReady: false,
       sameBrowser: false
     };
     let runElapsedMs = 0;
+    let runStartedAt = 0;
+    let guardTimer = null;
+    let previewTimer = null;
     let nextPresenceAtMs = 0;
     let presencePromptActive = false;
     let presenceDeadlineAtMs = 0;
@@ -445,28 +448,37 @@
 
     function confirmHostPresence() {
       if (!presencePromptActive || state.status !== 'running') return;
+      checkGuardrails();
+      if (state.status !== 'running') return;
       resetPresenceCheck();
       nextPresenceAtMs = runElapsedMs + randomPresenceIntervalMs();
     }
 
-    function getStateSnapshot() {
-      return {
-        status: state.status,
-        speed: L().speed,
-        autoStopPasses: L().autoStopPasses,
-        shape: L().shape,
-        color: L().color,
-        soundMode: L().soundMode,
-        hz: L().hz,
-        pitch: L().pitch,
-        passCount: state.passCount,
-        elapsedMs: state.elapsedMs,
-        theta: state.theta
-      };
-    }
-
     const sync = new HostSyncManager({
-      getStateSnapshot,
+      getTheta: () => state.theta,
+      onDesired: saveSettings,
+      onStart: beginPlayback,
+      onStop: stopPlayback,
+      onSessionEnded: () => {
+        if (!leavingPage) clearSettings();
+        invitePreview.textContent = 'Oturum kapandı. Yeni oturum oluşturun.';
+        copyInviteBtn.disabled = true;
+        verification.textContent = '';
+        if (previewOn) cancelPreview();
+      },
+      onVerification: (status) => {
+        verified = status === 'confirmed';
+        const labels = {
+          pending: 'Ayarlar doğrulanıyor…',
+          confirmed: 'Katılımcı ayarları doğrulandı.',
+          rejected: 'Yeni ayarlar uygulanamadı. Son geçerli ayarlar korundu.',
+          timeout: 'Ayarlar doğrulanamadı. Akış durduruldu.'
+        };
+        verification.textContent = labels[status];
+        if (status === 'rejected' || status === 'timeout') showGuardrailNotice(labels[status]);
+        if (verified && !previewOn) syncAudioConfig();
+        updateControlsUI();
+      },
       onPatientStatusChange: (info) => {
         const wasConnected = patientState.connected;
         patientState = {
@@ -478,10 +490,12 @@
           !patientState.sameBrowser && typeof info.rttMs === 'number' ? ` · ${info.rttMs} ms` : '';
 
         if (!patientState.connected) {
+          verified = false;
+          verification.textContent = '';
           statusBadge.setAttribute('data-state', 'waiting');
           statusText.textContent = 'Katılımcı Bekleniyor';
-          if (wasConnected && state.status === 'running') {
-            initiateStop('Katılımcı bağlantısı kesildiği için akış otomatik durduruldu.');
+          if (wasConnected && sync.session.open) {
+            showGuardrailNotice('Katılımcı bağlantısı kesildiği için akış otomatik durduruldu.');
           }
         } else if (!patientState.audioReady) {
           statusBadge.setAttribute('data-state', 'connected');
@@ -524,20 +538,19 @@
     });
 
     if (networkRetryBtn) {
-      networkRetryBtn.addEventListener('click', () => sync.retryNetwork());
+      listen(networkRetryBtn, 'click', () => sync.retryNetwork());
     }
 
     function refreshInviteUrl() {
-      sync.startNewSession();
+      sync.startNewSession(settingsOf(previewOn ? live : state));
+      copyInviteBtn.disabled = false;
       invitePreview.textContent = sync.getInviteUrl();
     }
 
     function syncAudioConfig() {
-      audio.setConfig({
-        soundMode: state.soundMode,
-        hz: state.hz,
-        pitch: state.pitch
-      });
+      const config = previewOn || state.status === 'idle' ? state : L();
+      audio.setConfig(config);
+      if (hostMonitorOn && state.status === 'running' && config.soundMode === 'sweep') audio.startSweep();
     }
 
     function updateControlsUI() {
@@ -563,6 +576,9 @@
           transportHintEl.innerHTML =
             'Başlatmak için önce katılımcı bağlantısını paylaşın · Ayarları denemek için "Ayarları Önizle"';
         }
+      } else if (sync.startPending) {
+        startStopIcon.textContent = '■';
+        startStopLabel.textContent = 'Başlatmayı İptal Et';
       } else if (state.status === 'running') {
         startStopIcon.textContent = '■';
         if (patientState.sameBrowser) {
@@ -664,7 +680,7 @@
       if (previewToggleBtn) {
         previewToggleBtn.setAttribute('aria-pressed', String(previewOn));
         const instantLock = applyMode === 'instant' && isPlayingNow();
-        previewToggleBtn.disabled = instantLock;
+        previewToggleBtn.disabled = instantLock || (!isPlayingNow() && !previewOn && performance.now() < pvCooldownUntil);
         previewToggleBtn.setAttribute(
           'data-tooltip',
           instantLock
@@ -683,7 +699,9 @@
       }
       if (previewBadge) previewBadge.classList.toggle('hidden', !previewOn || dual);
       const livePill = document.getElementById('stage-live-pill');
-      if (livePill) livePill.textContent = dual ? 'Önizleme' : 'Canlı Ön İzleme';
+      if (livePill) livePill.textContent = previewOn ? 'Önizleme' :
+        (verified && isPlayingNow() ? 'Canlı Ön İzleme' : 'Yerel Ön İzleme');
+      if (dualLabel) dualLabel.textContent = verified ? 'Katılımcıya Görünen' : 'Son Doğrulanan Ayarlar';
       if (previewApplyBtn) {
         previewApplyBtn.disabled = !previewDirty();
         previewApplyBtn.textContent = 'Katılımcıya Uygula';
@@ -705,12 +723,12 @@
       if (on === previewOn) return;
       if (on) {
         const playing = state.status === 'running' || state.status === 'stopping';
-        if (!playing && Date.now() < pvCooldownUntil) return;
+        if (!playing && performance.now() < pvCooldownUntil) return;
         live = settingsOf(state);
         previewOn = true;
         pvWasDual = playing;
         pvPlaying = true;
-        pvRunMs = 0;
+        if (!playing) limitPreview();
         pvTheta = 0;
         pvLastPeak = 0;
       } else {
@@ -721,15 +739,21 @@
       updateControlsUI();
     }
 
+    function limitPreview() {
+      clearTimeout(previewTimer);
+      pvRunMs = 0;
+      previewStartedAt = performance.now();
+      previewTimer = setTimeout(() => {
+        if (previewOn && !isDual()) cancelPreviewKeep();
+      }, PREVIEW_LIMIT_MS);
+    }
+
     function afterPreviewEnds() {
-      if (pvPlaying && !pvWasDual) pvCooldownUntil = Date.now() + PREVIEW_COOLDOWN_MS;
+      clearTimeout(previewTimer);
+      if (pvPlaying && !pvWasDual) pvCooldownUntil = performance.now() + PREVIEW_COOLDOWN_MS;
       pvPlaying = false;
       syncAudioConfig();
-      if (hostMonitorOn && state.status === 'running' && state.soundMode === 'sweep') {
-        audio.startSweep();
-      } else {
-        audio.stopSweep();
-      }
+      if (state.status !== 'running') audio.stopSweep();
       updateControlsUI();
     }
 
@@ -750,52 +774,60 @@
     }
 
     function broadcastUpdate() {
-      sync.broadcastState(getStateSnapshot());
+      if (!previewOn) sync.update(settingsOf(state));
     }
 
-    async function startStimulation() {
-      if (previewOn) applyPreview();
-      wakeLockWanted = true;
-      requestWakeLock();
+    function startStimulation() {
       if (!patientState.connected) {
-        showGuardrailNotice(
-          'Akışı başlatmak için önce bir katılımcının oturuma bağlanması gerekir.'
-        );
+        showGuardrailNotice('Akışı başlatmak için önce bir katılımcının oturuma bağlanması gerekir.');
         return;
       }
-      if (state.status === 'running') return;
-      if (hostMonitorOn) {
-        await audio.unlock();
-      }
+      if (previewOn) applyPreview();
+      if (hostMonitorOn) audio.unlock();
+      sync.start(settingsOf(state));
+      updateControlsUI();
+    }
+
+    function beginPlayback() {
+      wakeLockWanted = true;
+      requestWakeLock();
       showGuardrailNotice('');
       resetPresenceCheck();
       runElapsedMs = 0;
       lastTestSecShown = -1;
       nextPresenceAtMs = randomPresenceIntervalMs();
       state.status = 'running';
+      runStartedAt = performance.now();
+      guardTimer = setInterval(checkGuardrails, 250);
       syncAudioConfig();
-      if (hostMonitorOn && state.soundMode === 'sweep') {
-        audio.startSweep();
+      updateControlsUI();
+    }
+
+    function stopPlayback(immediate) {
+      clearInterval(guardTimer);
+      resetPresenceCheck();
+      wakeLockWanted = false;
+      releaseWakeLock();
+      if (immediate) {
+        state.status = 'idle';
+        state.theta = state.lastPeakIdx = 0;
+        if (previewOn) cancelPreview();
+        audio.stopNow();
+      } else if (state.status === 'running') {
+        state.status = 'stopping';
+        state.stopTargetTheta = Math.ceil(state.theta / Math.PI) * Math.PI;
+        audio.stopSweep();
       }
       updateControlsUI();
-      broadcastUpdate();
     }
 
     function initiateStop(reasonMessage = '') {
-      if (state.status === 'idle') return;
-      resetPresenceCheck();
-      state.status = 'stopping';
-      state.stopTargetTheta = Math.ceil(state.theta / Math.PI) * Math.PI;
-      audio.stopSweep();
-      if (reasonMessage) {
-        showGuardrailNotice(reasonMessage);
-      }
-      updateControlsUI();
-      broadcastUpdate();
+      sync.stop(true, false);
+      if (reasonMessage) showGuardrailNotice(reasonMessage);
     }
 
     function toggleStartStop() {
-      if (state.status === 'running') {
+      if (sync.startPending || state.status === 'running') {
         initiateStop();
       } else if (state.status === 'idle' || state.status === 'stopping') {
         startStimulation();
@@ -803,11 +835,11 @@
     }
 
     if (stillHereBtn) {
-      stillHereBtn.addEventListener('click', confirmHostPresence);
+      listen(stillHereBtn, 'click', confirmHostPresence);
     }
 
     // Event Listeners
-    copyInviteBtn.addEventListener('click', async () => {
+    listen(copyInviteBtn, 'click', async () => {
       const url = sync.getInviteUrl();
       try {
         await navigator.clipboard.writeText(url);
@@ -827,27 +859,20 @@
       }, 2000);
     });
 
-    newSessionBtn.addEventListener('click', () => {
+    listen(newSessionBtn, 'click', () => {
+      if (previewOn) cancelPreview();
       setApplyMode('preview');
-      if (state.status !== 'idle') {
-        state.status = 'idle';
-        state.theta = 0;
-        state.lastPeakIdx = 0;
-        wakeLockWanted = false;
-        releaseWakeLock();
-        audio.stopSweep();
-      }
       state.passCount = 0;
       state.elapsedMs = 0;
       refreshInviteUrl();
       updateControlsUI();
     });
 
-    startStopBtn.addEventListener('click', toggleStartStop);
-    if (applyModePreviewBtn) applyModePreviewBtn.addEventListener('click', () => setApplyMode('preview'));
-    if (applyModeInstantBtn) applyModeInstantBtn.addEventListener('click', () => setApplyMode('instant'));
+    listen(startStopBtn, 'click', toggleStartStop);
+    if (applyModePreviewBtn) listen(applyModePreviewBtn, 'click', () => setApplyMode('preview'));
+    if (applyModeInstantBtn) listen(applyModeInstantBtn, 'click', () => setApplyMode('instant'));
     if (previewToggleBtn) {
-      previewToggleBtn.addEventListener('click', () => {
+      listen(previewToggleBtn, 'click', () => {
         if (previewOn) {
           if (state.status === 'idle') cancelPreviewKeep();
           else cancelPreview();
@@ -855,13 +880,13 @@
       });
     }
     if (previewApplyBtn) {
-      previewApplyBtn.addEventListener('click', () => {
+      listen(previewApplyBtn, 'click', () => {
         if (state.status === 'idle' || !previewDirty()) cancelPreviewKeep();
         else applyPreview();
       });
     }
-    if (previewCancelBtn) previewCancelBtn.addEventListener('click', cancelPreview);
-    if (previewReplayBtn) previewReplayBtn.addEventListener('click', () => {});
+    if (previewCancelBtn) listen(previewCancelBtn, 'click', cancelPreview);
+    if (previewReplayBtn) listen(previewReplayBtn, 'click', () => {});
     // Oturum başlamamışken "Hazır" = ayarları koru, önizlemeyi kapat
     function cancelPreviewKeep() {
       if (!previewOn) return;
@@ -870,14 +895,14 @@
       afterPreviewEnds();
     }
 
-    resetCounterBtn.addEventListener('click', () => {
+    listen(resetCounterBtn, 'click', () => {
       state.passCount = 0;
       state.elapsedMs = 0;
       updateControlsUI();
       broadcastUpdate();
     });
 
-    speedSlider.addEventListener('input', () => {
+    listen(speedSlider, 'input', () => {
       beforeSettingChange();
       state.speed = parseFloat(speedSlider.value);
       updateControlsUI();
@@ -885,7 +910,7 @@
     });
 
     speedPresetBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.speed = parseFloat(btn.getAttribute('data-speed'));
         updateControlsUI();
@@ -894,7 +919,7 @@
     });
 
     autoStopBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.autoStopPasses = parseInt(btn.getAttribute('data-passes'), 10);
         updateControlsUI();
@@ -902,14 +927,14 @@
       });
     });
 
-    shapeOrbBtn.addEventListener('click', () => {
+    listen(shapeOrbBtn, 'click', () => {
       beforeSettingChange();
       state.shape = 'orb';
       updateControlsUI();
       broadcastUpdate();
     });
 
-    shapeLineBtn.addEventListener('click', () => {
+    listen(shapeLineBtn, 'click', () => {
       beforeSettingChange();
       state.shape = 'line';
       updateControlsUI();
@@ -917,7 +942,7 @@
     });
 
     colorSwatchBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.color = btn.getAttribute('data-color');
         updateControlsUI();
@@ -926,25 +951,17 @@
     });
 
     soundModeBtns.forEach((btn) => {
-      btn.addEventListener('click', async () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.soundMode = btn.getAttribute('data-sound-mode');
         syncAudioConfig();
-        if (hostMonitorOn && state.status === 'running') {
-          await audio.unlock();
-          if (state.soundMode === 'sweep') {
-            audio.startSweep();
-          } else {
-            audio.stopSweep();
-          }
-        }
         updateControlsUI();
         broadcastUpdate();
       });
     });
 
     hzBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.hz = parseInt(btn.getAttribute('data-hz'), 10);
         syncAudioConfig();
@@ -962,17 +979,17 @@
       broadcastUpdate();
     };
     if (hzSlider) {
-      hzSlider.addEventListener('input', () => applyCustomHz(posToHz(Number(hzSlider.value))));
+      listen(hzSlider, 'input', () => applyCustomHz(posToHz(Number(hzSlider.value))));
     }
     if (hzInput) {
-      hzInput.addEventListener('change', () => {
+      listen(hzInput, 'change', () => {
         applyCustomHz(Number(hzInput.value));
         hzInput.value = String(state.hz);
       });
     }
 
     pitchBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         beforeSettingChange();
         state.pitch = btn.getAttribute('data-pitch');
         syncAudioConfig();
@@ -981,7 +998,7 @@
       });
     });
 
-    hostAudioToggle.addEventListener('click', async () => {
+    listen(hostAudioToggle, 'click', async () => {
       hostMonitorOn = !hostMonitorOn;
       hostAudioToggle.setAttribute('aria-checked', String(hostMonitorOn));
       hostAudioToggle.setAttribute('aria-pressed', String(hostMonitorOn));
@@ -989,18 +1006,16 @@
 
       if (hostMonitorOn) {
         await audio.unlock();
+        if (!hostMonitorOn || !sync.session.open) return;
         audio.setVolume(parseFloat(hostVolumeSlider.value));
         audio.setEnabled(true);
         syncAudioConfig();
-        if (state.status === 'running' && state.soundMode === 'sweep') {
-          audio.startSweep();
-        }
       } else {
         audio.setEnabled(false);
       }
     });
 
-    hostVolumeSlider.addEventListener('input', () => {
+    listen(hostVolumeSlider, 'input', () => {
       audio.setVolume(parseFloat(hostVolumeSlider.value));
     });
 
@@ -1020,7 +1035,52 @@
         toggleStartStop();
       }
     }
-    document.addEventListener('keydown', handleKeyDown);
+    listen(document, 'keydown', handleKeyDown);
+
+    function checkGuardrails() {
+      if (state.status !== 'running') return;
+      runElapsedMs = performance.now() - runStartedAt;
+      // Guardrail 1: 10-second cap for same-browser local testing
+      if (state.status === 'running' && patientState.sameBrowser) {
+        const remainTestSec = Math.max(0, Math.ceil((LOCAL_TEST_LIMIT_MS - runElapsedMs) / 1000));
+        if (remainTestSec !== lastTestSecShown) {
+          lastTestSecShown = remainTestSec;
+          startStopLabel.textContent = `Durdur (Test · ${remainTestSec} sn)`;
+        }
+        if (runElapsedMs >= LOCAL_TEST_LIMIT_MS) {
+          initiateStop('Yerel tek bilgisayar ön izlemesi 10 saniye sonunda otomatik durduruldu.');
+        }
+      }
+
+      // Guardrail 2: Random 40–50s "Buradayım" host presence check on remote sessions
+      if (state.status === 'running' && !patientState.sameBrowser) {
+        if (!presencePromptActive && runElapsedMs >= nextPresenceAtMs) {
+          presencePromptActive = true;
+          presenceDeadlineAtMs = nextPresenceAtMs + PRESENCE_GRACE_MS;
+          lastPresenceSecShown = -1;
+          if (presenceCheckBar) {
+            presenceCheckBar.classList.remove('hidden');
+          }
+        }
+
+        if (presencePromptActive) {
+          const remainPresenceSec = Math.max(
+            0,
+            Math.ceil((presenceDeadlineAtMs - runElapsedMs) / 1000)
+          );
+          if (remainPresenceSec !== lastPresenceSecShown) {
+            lastPresenceSecShown = remainPresenceSec;
+            if (presenceCountdownEl) {
+              presenceCountdownEl.textContent = String(remainPresenceSec);
+            }
+          }
+          if (runElapsedMs >= presenceDeadlineAtMs) {
+            initiateStop('Yönetici aktivite onayı alınmadığı için akış otomatik durduruldu.');
+          }
+        }
+      }
+
+    }
 
     // Animation loop
     let lastTime = performance.now();
@@ -1030,17 +1090,21 @@
     function tick(now) {
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
+      if (state.status === 'running') {
+        sync.checkHealth();
+        checkGuardrails();
+      }
 
       if (state.status === 'running') {
         const dtMs = dt * 1000;
         state.elapsedMs += dtMs;
-        runElapsedMs += dtMs;
+
         state.theta += Math.PI * L().speed * dt;
 
         // Katılımcı akışı kendi saatiyle sürdürür; yönetici ekranı onun konumuna yetişir.
-        const rep = sync.getPatientReport();
-        if (rep && rep.status === 'running' && Date.now() - rep.at < 4000) {
-          const ageSec = (Date.now() - rep.at) / 1000 + (sync.rttMs || 0) / 2000;
+        const rep = sync.patientReport;
+        if (rep && rep.status === 'running' && performance.now() - rep.at < 4000) {
+          const ageSec = (performance.now() - rep.at) / 1000 + (sync.rttMs || 0) / 2000;
           const target = rep.theta + Math.PI * L().speed * ageSec;
           const diff = target - state.theta;
           if (Math.abs(diff) > 1) {
@@ -1067,54 +1131,14 @@
           }
         }
 
-        // Guardrail 1: 10-second cap for same-browser local testing
-        if (state.status === 'running' && patientState.sameBrowser) {
-          const remainTestSec = Math.max(0, Math.ceil((LOCAL_TEST_LIMIT_MS - runElapsedMs) / 1000));
-          if (remainTestSec !== lastTestSecShown) {
-            lastTestSecShown = remainTestSec;
-            startStopLabel.textContent = `Durdur (Test · ${remainTestSec} sn)`;
-          }
-          if (runElapsedMs >= LOCAL_TEST_LIMIT_MS) {
-            initiateStop('Yerel tek bilgisayar ön izlemesi 10 saniye sonunda otomatik durduruldu.');
-          }
-        }
-
-        // Guardrail 2: Random 40–50s "Buradayım" host presence check on remote sessions
-        if (state.status === 'running' && !patientState.sameBrowser) {
-          if (!presencePromptActive && runElapsedMs >= nextPresenceAtMs) {
-            presencePromptActive = true;
-            presenceDeadlineAtMs = runElapsedMs + PRESENCE_GRACE_MS;
-            lastPresenceSecShown = -1;
-            if (presenceCheckBar) {
-              presenceCheckBar.classList.remove('hidden');
-            }
-          }
-
-          if (presencePromptActive) {
-            const remainPresenceSec = Math.max(
-              0,
-              Math.ceil((presenceDeadlineAtMs - runElapsedMs) / 1000)
-            );
-            if (remainPresenceSec !== lastPresenceSecShown) {
-              lastPresenceSecShown = remainPresenceSec;
-              if (presenceCountdownEl) {
-                presenceCountdownEl.textContent = String(remainPresenceSec);
-              }
-            }
-            if (runElapsedMs >= presenceDeadlineAtMs) {
-              initiateStop('Yönetici aktivite onayı alınmadığı için akış otomatik durduruldu.');
-            }
-          }
-        }
-
         const currentSec = Math.floor(state.elapsedMs / 1000);
         if (currentSec !== lastTimerDisplayedSec) {
           lastTimerDisplayedSec = currentSec;
           setTimerEl.textContent = formatDuration(state.elapsedMs);
         }
 
-        if (hostMonitorOn && !previewOn && state.soundMode === 'sweep') {
-          audio.updateSweep(Math.sin(state.theta), state.hz);
+        if (hostMonitorOn && !previewOn && L().soundMode === 'sweep' && state.status === 'running') {
+          audio.updateSweep(Math.sin(state.theta), L().hz);
         }
       } else if (state.status === 'stopping') {
         const returnSpeed = Math.max(0.9, L().speed);
@@ -1140,13 +1164,13 @@
           pvWasDual = dual;
           // Oturum bitince sınırlı moda geç: 10 sn'yi yeniden say
           if (!dual) {
-            pvRunMs = 0;
+            limitPreview();
             pvPlaying = true;
           }
         }
         if (dual && !pvPlaying) pvPlaying = true;
         if (pvPlaying) {
-          pvRunMs += dt * 1000;
+          pvRunMs = performance.now() - previewStartedAt;
           pvTheta += Math.PI * state.speed * dt;
           const pvPeak = Math.floor((pvTheta + Math.PI / 2) / Math.PI);
           if (pvPeak > pvLastPeak) {
@@ -1185,7 +1209,7 @@
         }
       } else {
         if (previewToggleBtn && !isDual()) {
-          const cd = Math.ceil((pvCooldownUntil - Date.now()) / 1000);
+          const cd = Math.ceil((pvCooldownUntil - performance.now()) / 1000);
           const label = cd > 0 ? `Ayarları Önizle (${cd} sn)` : 'Ayarları Önizle';
           if (label !== pvLabelShown) {
             pvLabelShown = label;
@@ -1201,7 +1225,8 @@
           pvWasDual = false;
         }
         const xNorm = state.status === 'idle' ? 0 : Math.sin(state.theta);
-        renderStimulus(canvas, xNorm, state.shape, state.color, true);
+        const display = isPlayingNow() ? L() : state;
+        renderStimulus(canvas, xNorm, display.shape, display.color, true);
       }
 
       rafId = global.requestAnimationFrame(tick);
@@ -1213,10 +1238,12 @@
     updateControlsUI();
     rafId = global.requestAnimationFrame(tick);
 
-    return () => {
+    return (pageHide = false) => {
+      leavingPage = pageHide;
       if (rafId) global.cancelAnimationFrame(rafId);
+      clearTimeout(previewTimer);
+      clearInterval(guardTimer);
       if (noticeTimer) clearTimeout(noticeTimer);
-      document.removeEventListener('keydown', handleKeyDown);
       audio.setEnabled(false);
       sync.destroy({ notifyEnd: true });
     };
@@ -1239,6 +1266,7 @@
       status: 'idle',
       speed: 1.2,
       speedEff: 1.2,
+      autoStopPasses: 0,
       shape: 'orb',
       color: '#22c55e',
       soundMode: 'sweep',
@@ -1249,8 +1277,9 @@
       stopTargetTheta: 0
     };
 
-    let hostLostTimer = null;
-    const HOST_LOST_STOP_MS = 12000;
+    const stopBtn = document.getElementById('patient-stop-btn');
+    let testTimer;
+    stopBtn.classList.add('hidden');
     const canvas = document.getElementById('patient-canvas');
     const welcomeCard = document.getElementById('patient-welcome-card');
     const lockedCard = document.getElementById('patient-locked-card');
@@ -1287,87 +1316,61 @@
       }
     }
 
-    function applyHostState(next, meta) {
-      const prevStatus = state.status;
-      const oneWaySec = meta && typeof meta.oneWayMs === 'number' ? meta.oneWayMs / 1000 : 0;
-      const speedNow = Number(next.speed) || 1.2;
-      // Yalnızca akışa ilk girişte (veya sayfa yenilenince) yöneticinin açısını kullan;
-      // sonrasında katılımcı kendi saatiyle kesintisiz ilerler, yönetici yetişir.
-      const compensatedTheta =
-        typeof next.theta === 'number' && next.status === 'running'
-          ? next.theta + Math.PI * speedNow * oneWaySec
-          : next.theta;
-      state.speed = Number(next.speed) || 1.2;
-      if (prevStatus === 'idle') state.speedEff = state.speed;
-      state.shape = next.shape || 'orb';
-      state.color = next.color || '#22c55e';
-      state.soundMode = next.soundMode || 'sweep';
-      state.hz = Number(next.hz) || 528;
-      state.pitch = next.pitch || 'mid';
+    function applySettings(config) {
+      const previous = settingsOf(state);
+      try {
+        audio.setConfig(config);
+        const accepted = { ...config, soundMode: audio.soundMode, hz: audio.hz, pitch: audio.pitch };
+        if (!sameSettings(config, accepted)) throw new Error('Ses ayarları uygulanamadı.');
+        if (hasJoined && state.status === 'running' && config.soundMode === 'sweep' &&
+            previous.soundMode !== 'sweep') audio.startSweep();
+        Object.assign(state, accepted);
+        if (state.status === 'idle') state.speedEff = state.speed;
+        return settingsOf(state);
+      } catch (error) {
+        audio.setConfig(previous);
+        if (hasJoined && state.status === 'running' && previous.soundMode === 'sweep') audio.startSweep();
+        throw error;
+      }
+    }
 
-      audio.setConfig({
-        soundMode: state.soundMode,
-        hz: state.hz,
-        pitch: state.pitch
-      });
+    function beginPlayback(theta, oneWayMs) {
+      if (state.status === 'idle') {
+        state.theta = theta + Math.PI * state.speed * oneWayMs / 1000;
+        state.lastPeakIdx = Math.floor((state.theta + Math.PI / 2) / Math.PI);
+      }
+      state.status = 'running';
+      wakeLockWanted = true;
+      requestWakeLock();
+      stopBtn.classList.remove('hidden');
+      if (hasJoined && state.soundMode === 'sweep') audio.startSweep();
+      revealControlsAndScheduleHide();
+    }
 
-      const incomingStatus = next.status || 'idle';
-
-      if (incomingStatus === 'running') {
-        if (prevStatus === 'idle') {
-          state.theta = typeof compensatedTheta === 'number' ? compensatedTheta : 0;
-          state.lastPeakIdx = Math.floor((state.theta + Math.PI / 2) / Math.PI);
-        } else if (typeof compensatedTheta === 'number' && prevStatus === 'stopping') {
-          // durma sırasında yeniden başlatma: kendi konumunu koru
-        }
-        state.status = 'running';
-        wakeLockWanted = true;
-        requestWakeLock();
-        if (hasJoined && state.soundMode === 'sweep') {
-          audio.startSweep();
-        } else if (state.soundMode !== 'sweep') {
-          audio.stopSweep();
-        }
-        revealControlsAndScheduleHide();
-      } else if (incomingStatus === 'stopping') {
-        if (prevStatus === 'running') {
-          state.status = 'stopping';
-          state.stopTargetTheta = Math.ceil(state.theta / Math.PI) * Math.PI;
-          audio.stopSweep();
-        }
-        revealControlsAndScheduleHide();
+    function stopPlayback(immediate) {
+      wakeLockWanted = false;
+      releaseWakeLock();
+      clearTimeout(testTimer);
+      if (!immediate && state.status === 'running') {
+        state.status = 'stopping';
+        state.stopTargetTheta = Math.ceil(state.theta / Math.PI) * Math.PI;
+        audio.stopSweep();
       } else {
         state.status = 'idle';
-        state.theta = 0;
-        state.lastPeakIdx = 0;
-        wakeLockWanted = false;
-        releaseWakeLock();
-        audio.stopSweep();
-        revealControlsAndScheduleHide();
+        state.theta = state.lastPeakIdx = 0;
+        audio.stopNow();
       }
+      stopBtn.classList.add('hidden');
+      revealControlsAndScheduleHide();
     }
 
     const sync = new ClientSyncManager({
       sessionId,
-      onStateUpdate: applyHostState,
+      applySettings,
+      onStart: beginPlayback,
+      onStop: stopPlayback,
       getLocalProgress: () => ({ theta: state.theta, status: state.status }),
       onConnectionStatus: (connState, detail) => {
-        if (connState === 'connected') {
-          if (hostLostTimer) {
-            clearTimeout(hostLostTimer);
-            hostLostTimer = null;
-          }
-        } else if (connState === 'connecting' && state.status === 'running' && !hostLostTimer) {
-          // Yönetici sinyali kesildi: akış kesintisiz sürer, ama süresiz değil
-          hostLostTimer = setTimeout(() => {
-            hostLostTimer = null;
-            if (state.status === 'running') {
-              state.status = 'stopping';
-              state.stopTargetTheta = Math.ceil(state.theta / Math.PI) * Math.PI;
-              audio.stopSweep();
-            }
-          }, HOST_LOST_STOP_MS);
-        }
         if (connState === 'connected') {
           welcomeStatusEl.textContent = 'Yönetici oturumuna bağlanıldı. Hazır olduğunuzda katılabilirsiniz.';
           connDot.style.backgroundColor = 'var(--accent)';
@@ -1410,10 +1413,15 @@
       }
     });
 
+    listen(stopBtn, 'click', () => sync.stop());
+    welcomeCard.classList.remove('hidden');
+    endedCard.classList.add('hidden');
+    lockedCard.classList.add('hidden');
+    controlsBar.classList.add('hidden');
     sync.connect();
     global.__avDebug = () => ({ role: 'patient', ...state });
 
-    testLeftBtn.addEventListener('click', async () => {
+    listen(testLeftBtn, 'click', async () => {
       await audio.playChannelTest('left');
       testLeftBtn.textContent = '◄ Sol Çalıyor...';
       setTimeout(() => {
@@ -1421,7 +1429,7 @@
       }, 900);
     });
 
-    testRightBtn.addEventListener('click', async () => {
+    listen(testRightBtn, 'click', async () => {
       await audio.playChannelTest('right');
       testRightBtn.textContent = 'Sağ Çalıyor... ►';
       setTimeout(() => {
@@ -1429,8 +1437,9 @@
       }, 900);
     });
 
-    joinBtn.addEventListener('click', async () => {
+    listen(joinBtn, 'click', async () => {
       await audio.unlock();
+      if (!sync.session.open) return;
       audio.setVolume(parseFloat(volumeSlider.value));
       audio.setEnabled(true);
       audio.setConfig({
@@ -1443,7 +1452,7 @@
       welcomeCard.classList.add('hidden');
       controlsBar.classList.remove('hidden');
 
-      sync.updateClientStatus({ audioReady: true });
+      sync.audioReady = audio.isUnlocked();
 
       if (state.status === 'running' && state.soundMode === 'sweep') {
         audio.startSweep();
@@ -1451,15 +1460,16 @@
       revealControlsAndScheduleHide();
     });
 
-    volumeSlider.addEventListener('input', () => {
+    listen(volumeSlider, 'input', () => {
       audio.setVolume(parseFloat(volumeSlider.value));
       revealControlsAndScheduleHide();
     });
 
-    barTestBtn.addEventListener('click', async () => {
+    listen(barTestBtn, 'click', async () => {
       await audio.playChannelTest('left');
       barTestBtn.textContent = 'Sol ► Sağ...';
-      setTimeout(() => {
+      if (!sync.session.open) return;
+      testTimer = setTimeout(() => {
         audio.playChannelTest('right');
       }, 360);
       setTimeout(() => {
@@ -1468,7 +1478,7 @@
       revealControlsAndScheduleHide();
     });
 
-    fullscreenBtn.addEventListener('click', async () => {
+    listen(fullscreenBtn, 'click', async () => {
       try {
         if (!document.fullscreenElement) {
           await document.documentElement.requestFullscreen();
@@ -1484,11 +1494,11 @@
     function onFullscreenChange() {
       fullscreenBtn.textContent = document.fullscreenElement ? 'Tam Ekrandan Çık' : 'Tam Ekran';
     }
-    document.addEventListener('fullscreenchange', onFullscreenChange);
+    listen(document, 'fullscreenchange', onFullscreenChange);
 
     // Reveal floating controls on user pointer/touch activity
     ['mousemove', 'pointerdown', 'touchstart'].forEach((evt) => {
-      patientView.addEventListener(evt, revealControlsAndScheduleHide, { passive: true });
+      listen(patientView, evt, revealControlsAndScheduleHide, { passive: true });
     });
 
     // Animation loop
@@ -1498,6 +1508,7 @@
     function tick(now) {
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
+      if (state.status === 'running') sync.checkHealth();
 
       if (state.status === 'running') {
         // Hız değişimlerini 0.5–1 sn'de yumuşakça uygula
@@ -1539,8 +1550,8 @@
 
     return () => {
       if (rafId) global.cancelAnimationFrame(rafId);
+      clearTimeout(testTimer);
       if (hideControlsTimer) clearTimeout(hideControlsTimer);
-      document.removeEventListener('fullscreenchange', onFullscreenChange);
       audio.setEnabled(false);
       sync.destroy();
     };
@@ -1556,12 +1567,21 @@
 
   let cleanupTooltip = null;
   let cleanupMode = null;
+  let handlers;
+
+  function listen(target, type, callback, options) {
+    target.addEventListener(type, callback, { ...options, signal: handlers.signal });
+  }
+
+  function leaveMode(pageHide) {
+    handlers?.abort();
+    cleanupMode?.(pageHide);
+    cleanupMode = null;
+  }
 
   function boot() {
-    if (cleanupMode) {
-      cleanupMode();
-      cleanupMode = null;
-    }
+    leaveMode(false);
+    handlers = new AbortController();
     if (!cleanupTooltip) {
       cleanupTooltip = initTooltipController();
     }
@@ -1580,4 +1600,8 @@
     boot();
   }
   global.addEventListener('hashchange', boot);
+  global.addEventListener('pagehide', () => leaveMode(true));
+  global.addEventListener('pageshow', event => {
+    if (event.persisted) boot();
+  });
 })(window);
