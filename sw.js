@@ -1,17 +1,37 @@
-﻿// Ağ öncelikli servis çalışanı: her zaman güncel dosyayı dener, çevrimdışıysa önbelleğe düşer.
-const CACHE = 'avsync-v1';
+// Ağ öncelikli servis çalışanı: yalnızca uygulamanın statik dosyalarını saklar.
+const CACHE = 'avsync-v2';
+const STATIC_PATHS = new Set([
+  './', './index.html', './styles.css', './audio.js', './sync.js',
+  './app.js', './manifest.webmanifest', './icon.svg', './vendor/peerjs.min.js',
+  './peerjs.min.js'
+].map((path) => new URL(path, self.registration.scope).pathname));
+
 self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    await caches.delete('avsync-v1');
+    await self.clients.claim();
+  })());
+});
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
-  event.respondWith(
-    fetch(req)
-      .then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(req, copy));
-        return res;
-      })
-      .catch(() => caches.match(req))
-  );
+  const url = new URL(req.url);
+  if (req.method !== 'GET' || url.origin !== self.location.origin ||
+      !STATIC_PATHS.has(url.pathname) ||
+      (url.search && !/^\?v=[a-zA-Z0-9._-]+$/.test(url.search))) return;
+  event.respondWith((async () => {
+    try {
+      const res = await fetch(req);
+      if (res.ok && !res.redirected) {
+        try {
+          const cache = await caches.open(CACHE);
+          await cache.put(req, res.clone());
+        } catch (e) {}
+      }
+      return res;
+    } catch (e) {
+      const cache = await caches.open(CACHE);
+      return (await cache.match(req)) || Response.error();
+    }
+  })());
 });
