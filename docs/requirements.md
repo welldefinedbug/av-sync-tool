@@ -9,3 +9,14 @@ This is a descriptive baseline recovered from the existing [README](../README.md
 - No new collection or persistence of personal data without approval.
 
 Remote-network reliability, security and privacy guarantees require separate verification. Existing smoke tests do not establish clinical safety or remote transport correctness.
+
+## Session lifecycle
+
+- Enforce one selected transport and participant per connection epoch.
+- Apply complete host settings during execution and verify the participant's
+  accepted configuration. Show pending and rejected changes separately.
+- Require a new therapist START after STOP, loss or reconnection. Either
+  endpoint stops on lost health. Unresolved verification stops execution.
+- Keep local volume control, participant STOP and the existing preview, test
+  and activity limits. Restore only validated settings across a host refresh.
+- Follow the [session contract](protocol.md) and [verification plan](development.md).
