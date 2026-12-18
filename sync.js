@@ -19,13 +19,10 @@
 
   function generateSessionId(length = 16) {
     const bytes = new Uint8Array(length);
-    if (global.crypto && global.crypto.getRandomValues) {
-      global.crypto.getRandomValues(bytes);
-    } else {
-      for (let i = 0; i < length; i++) {
-        bytes[i] = Math.floor(Math.random() * 256);
-      }
+    if (!global.crypto || typeof global.crypto.getRandomValues !== 'function') {
+      throw new Error('Kriptografik rastgele sayı üretimi desteklenmiyor.');
     }
+    global.crypto.getRandomValues(bytes);
     let out = '';
     for (let i = 0; i < length; i++) {
       out += ID_ALPHABET[bytes[i] % ID_ALPHABET.length];
