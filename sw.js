@@ -1,7 +1,7 @@
 // Ağ öncelikli servis çalışanı: yalnızca uygulamanın statik dosyalarını saklar.
 const CACHE = 'avsync-v2';
 const STATIC_PATHS = new Set([
-  './', './index.html', './styles.css', './audio.js', './sync.js',
+  './', './index.html', './styles.css', './audio.js', './session.js', './sync.js',
   './app.js', './manifest.webmanifest', './icon.svg', './vendor/peerjs.min.js',
   './peerjs.min.js'
 ].map((path) => new URL(path, self.registration.scope).pathname));

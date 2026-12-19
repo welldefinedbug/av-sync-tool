@@ -18,6 +18,10 @@
       this.hz = 528;
       this.pitch = 'mid'; // 'low' | 'mid' | 'high'
 
+      this.transients = new Set();
+      this.testGeneration = 0;
+      this.testTimers = new Set();
+      this.testGain = null;
       this.sweepNodes = null;
       this.sweepStoppingTimer = null;
     }
@@ -220,6 +224,24 @@
       }
     }
 
+    stopNow() {
+      this.cancelAudioTest();
+      for (const node of this.transients) node.disconnect();
+      this.transients.clear();
+      clearTimeout(this.sweepStoppingTimer);
+      this.sweepStoppingTimer = null;
+      const nodes = this.sweepNodes;
+      if (!nodes) return;
+      nodes.panner.disconnect();
+      for (const osc of [nodes.osc1, nodes.osc2, nodes.osc3]) osc.stop();
+      this.sweepNodes = null;
+    }
+
+    trackTransient(panner, source) {
+      this.transients.add(panner);
+      source.onended = () => this.transients.delete(panner);
+    }
+
     stopSweep() {
       if (!this.sweepNodes || !this.ctx) return;
       const nodes = this.sweepNodes;
@@ -297,6 +319,7 @@
       g1.connect(env);
       g2.connect(env);
       env.connect(panner);
+      this.trackTransient(panner, osc1);
       panner.connect(targetGainNode || this.masterGain);
 
       osc1.start(now);
@@ -329,6 +352,7 @@
 
       osc.connect(env);
       env.connect(panner);
+      this.trackTransient(panner, osc);
       panner.connect(this.masterGain);
 
       osc.start(now);
@@ -367,6 +391,7 @@
       osc.connect(filter);
       filter.connect(bodyEnv);
       bodyEnv.connect(panner);
+      this.trackTransient(panner, osc);
       osc.start(now);
       osc.stop(now + 0.08);
 
@@ -393,31 +418,51 @@
       }
     }
 
+    cancelAudioTest() {
+      this.testGeneration++;
+      for (const timer of this.testTimers) clearTimeout(timer);
+      this.testTimers.clear();
+      if (this.testGain) {
+        this.testGain.disconnect();
+        this.testGain = null;
+      }
+    }
+
     async playChannelTest(channel) {
+      if (!['left', 'right', 'both'].includes(channel)) return false;
+      this.cancelAudioTest();
+      const generation = this.testGeneration;
       const ok = await this.unlock();
-      if (!ok || !this.ctx || !this.compressor) return false;
+      if (generation !== this.testGeneration || !ok || !this.ctx || !this.compressor) return false;
 
-      const panVal = channel === 'left' ? -1.0 : 1.0;
-      const baseHz = channel === 'left' ? 528 : 639;
-      const testGain = this.ctx.createGain();
-      testGain.gain.setValueAtTime(clamp(Math.max(0.35, this.volume), 0.1, 1), this.ctx.currentTime);
-      testGain.connect(this.compressor);
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(clamp(Math.max(0.35, this.volume), 0.1, 1), this.ctx.currentTime);
+      gain.connect(this.compressor);
+      this.testGain = gain;
 
-      this._playHarmonicPulse(panVal, baseHz, testGain);
-      setTimeout(() => {
-        if (this.ctx && this.ctx.state === 'running') {
-          this._playHarmonicPulse(panVal, baseHz * 1.25, testGain);
+      const current = () => generation === this.testGeneration && this.testGain === gain;
+      const schedule = (fn, delay) => {
+        const timer = setTimeout(() => {
+          this.testTimers.delete(timer);
+          if (current()) fn();
+        }, delay);
+        this.testTimers.add(timer);
+      };
+      const pulse = (side, harmonic = 1) => {
+        if (current() && this.ctx.state === 'running') {
+          this._playHarmonicPulse(side === 'left' ? -1 : 1,
+            (side === 'left' ? 528 : 639) * harmonic, gain);
         }
-      }, 170);
+      };
 
-      setTimeout(() => {
-        try {
-          testGain.disconnect();
-        } catch (err) {
-          // Ignore disconnect error
-        }
-      }, 900);
-
+      const first = channel === 'right' ? 'right' : 'left';
+      pulse(first);
+      schedule(() => pulse(first, 1.25), 170);
+      if (channel === 'both') {
+        schedule(() => pulse('right'), 360);
+        schedule(() => pulse('right', 1.25), 530);
+      }
+      schedule(() => this.cancelAudioTest(), channel === 'both' ? 1260 : 900);
       return true;
     }
   }
