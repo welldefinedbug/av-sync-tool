@@ -1,6 +1,6 @@
 ﻿{
   "name": "av-sync-tool",
   "private": true,
-  "scripts": { "check": "node --check app.js && node --check audio.js && node --check session.js && node --check sync.js", "test": "node --test tests/session.mjs tests/protocol.mjs && node tests/smoke.mjs" },
+  "scripts": { "check": "node --check app.js && node --check audio.js && node --check session.js && node --check sync.js", "test": "node --test tests/session.mjs tests/protocol.mjs tests/audio.mjs && node tests/smoke.mjs" },
   "devDependencies": { "playwright": "^1.49.0" }
 }

@@ -151,7 +151,7 @@
 
     checkHealth() {
       const now = performance.now();
-      if (!this.session.open) return false;
+      if (!this.session?.open) return false;
       if (now >= this.session.reconnectDeadline) {
         this.destroy();
         return false;
@@ -238,11 +238,11 @@
     }
 
     getInviteUrl() {
-      return this.session.open ? global.location.href.split('#')[0] + '#oturum=' + this.session.id : '';
+      return this.session?.open ? global.location.href.split('#')[0] + '#oturum=' + this.session.id : '';
     }
 
     retryNetwork() {
-      if (!this.session.open) return;
+      if (!this.session?.open) return;
       if (this.path && this.path !== this.bc) this.suspend();
       clearTimeout(this.peerTimer);
       const peer = this.peer;
@@ -355,7 +355,7 @@
     }
 
     update(config) {
-      if (!this.session.open || !validSettings(config)) return false;
+      if (!this.session?.open || !validSettings(config)) return false;
       if (!this.desired || !sameSettings(this.desired.config, config)) {
         this.desired = { version: (this.desired?.version || 0) + 1, config: settingsOf(config) };
         this.options.onDesired?.(this.session.id, this.desired);

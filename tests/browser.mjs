@@ -4,6 +4,43 @@ const waitStatus = (page, status) => page.waitForFunction(s => window.__avDebug?
 const invite = page => page.locator('#invite-url-preview').textContent();
 const verified = page => page.waitForFunction(() => document.querySelector('#config-status')?.textContent.includes('doğrulandı'));
 
+// Exercise the real host UI when secure session allocation is unavailable.
+export async function sessionCreation(browser, base) {
+  const context = await browser.newContext({serviceWorkers: 'block'});
+  await context.route('**/*', route => route.request().url().startsWith(base) ? route.continue() : route.abort());
+  await context.routeWebSocket('**/*', () => {});
+  await context.addInitScript(() => {
+    Object.defineProperty(crypto, 'getRandomValues', { configurable: true, value: undefined });
+  });
+  const host = await context.newPage();
+  const errors = [];
+  host.on('pageerror', e => errors.push(e.message));
+  await host.goto(base);
+  await waitStatus(host, 'idle');
+  assert.match(await invite(host), /güvenli oturum oluşturmayı desteklemiyor/);
+  assert.equal(await host.locator('#copy-invite-btn').isDisabled(), true);
+  assert.equal(await host.locator('#start-stop-btn').getAttribute('aria-disabled'), 'true');
+  assert.equal(await host.locator('#network-status').getAttribute('data-state'), 'error');
+  // Configuration edits remain safe when no session was allocated.
+  await host.click('[data-speed="1.9"]');
+  await host.evaluate(() => { delete crypto.getRandomValues; });
+  await host.click('#new-session-btn');
+  assert.match(await invite(host), /#oturum=[a-z0-9]+/);
+  assert.equal(await host.locator('#copy-invite-btn').isEnabled(), true);
+  assert.equal(await host.evaluate(() => window.__avDebug().speed), 1.9);
+
+  // Failure while replacing an existing invitation must not leave it shareable.
+  await host.evaluate(() => {
+    Object.defineProperty(crypto, 'getRandomValues', { configurable: true, value: undefined });
+  });
+  await host.click('#new-session-btn');
+  assert.match(await invite(host), /güvenli oturum oluşturmayı desteklemiyor/);
+  assert.equal(await host.locator('#copy-invite-btn').isDisabled(), true);
+  assert.equal(await host.evaluate(() => sessionStorage.getItem('avsync.host.v1')), null);
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
 export async function lifecycle(browser, base) {
   const context = await browser.newContext({serviceWorkers: 'block'});
   await context.route('**/*', route => route.request().url().startsWith(base) ? route.continue() : route.abort());
@@ -17,6 +54,36 @@ export async function lifecycle(browser, base) {
   await verified(host);
   await participant.click('#patient-join-btn');
   await host.click('[data-speed="1.9"]');
+  await host.click('#start-stop-btn');
+  await waitStatus(participant, 'running');
+  // Start overlapping local test requests, then STOP whilst a cue is pending.
+  await participant.evaluate(() => {
+    const engine = window.BilateralAudioEngine.prototype;
+    const play = engine.playChannelTest;
+    const pulse = engine._playHarmonicPulse;
+    window.testPulseCount = 0;
+    engine.playChannelTest = function (...args) {
+      window.testEngine = this;
+      return play.apply(this, args);
+    };
+    engine._playHarmonicPulse = function (...args) {
+      if (args[2]) window.testPulseCount++;
+      return pulse.apply(this, args);
+    };
+    const button = document.querySelector('#patient-bar-test-btn');
+    button.click();
+    button.click();
+  });
+  await participant.waitForFunction(() => window.testPulseCount > 0);
+  const stoppedAt = await participant.evaluate(() => {
+    document.querySelector('#patient-stop-btn').click();
+    if (window.testEngine.testGain !== null || window.testEngine.testTimers.size !== 0)
+      throw Error('Audio test not cancelled by STOP');
+    return window.testPulseCount;
+  });
+  await waitStatus(host, 'idle');
+  await participant.waitForTimeout(650);
+  assert.equal(await participant.evaluate(() => window.testPulseCount), stoppedAt);
   await host.click('#start-stop-btn');
   await waitStatus(participant, 'running');
   await participant.evaluate(() => {

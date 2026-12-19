@@ -542,9 +542,23 @@
     }
 
     function refreshInviteUrl() {
-      sync.startNewSession(settingsOf(previewOn ? live : state));
-      copyInviteBtn.disabled = false;
-      invitePreview.textContent = sync.getInviteUrl();
+      copyInviteBtn.disabled = true;
+      try {
+        sync.startNewSession(settingsOf(previewOn ? live : state));
+        invitePreview.textContent = sync.getInviteUrl();
+        copyInviteBtn.disabled = false;
+        showGuardrailNotice('');
+      } catch {
+        sync.destroy({ notifyEnd: true });
+        const message = typeof global.crypto?.getRandomValues !== 'function'
+          ? 'Tarayıcınız güvenli oturum oluşturmayı desteklemiyor.'
+          : 'Oturum oluşturulamadı.';
+        invitePreview.textContent = message;
+        networkStatusEl.setAttribute('data-state', 'error');
+        networkStatusText.textContent = message + ' Yeni oturum oluşturmayı deneyin.';
+        networkRetryBtn.classList.add('hidden');
+        showGuardrailNotice(message);
+      }
     }
 
     function syncAudioConfig() {
@@ -841,6 +855,7 @@
     // Event Listeners
     listen(copyInviteBtn, 'click', async () => {
       const url = sync.getInviteUrl();
+      if (!url) return;
       try {
         await navigator.clipboard.writeText(url);
       } catch (err) {
@@ -1006,7 +1021,7 @@
 
       if (hostMonitorOn) {
         await audio.unlock();
-        if (!hostMonitorOn || !sync.session.open) return;
+        if (!hostMonitorOn || !sync.session?.open) return;
         audio.setVolume(parseFloat(hostVolumeSlider.value));
         audio.setEnabled(true);
         syncAudioConfig();
@@ -1278,7 +1293,9 @@
     };
 
     const stopBtn = document.getElementById('patient-stop-btn');
-    let testTimer;
+    let audioTestLabelTimer;
+    let resetAudioTestLabel;
+    let audioTestUiGeneration = 0;
     stopBtn.classList.add('hidden');
     const canvas = document.getElementById('patient-canvas');
     const welcomeCard = document.getElementById('patient-welcome-card');
@@ -1347,10 +1364,35 @@
       revealControlsAndScheduleHide();
     }
 
+    function clearAudioTestLabel() {
+      audioTestUiGeneration++;
+      clearTimeout(audioTestLabelTimer);
+      audioTestLabelTimer = null;
+      resetAudioTestLabel?.();
+      resetAudioTestLabel = null;
+    }
+
+    function cancelAudioTest() {
+      clearAudioTestLabel();
+      audio.cancelAudioTest();
+    }
+
+    async function runAudioTest(button, channel, activeLabel, idleLabel, duration) {
+      if (!sync.session.open) return;
+      clearAudioTestLabel();
+      const generation = audioTestUiGeneration;
+      const played = await audio.playChannelTest(channel);
+      if (!played || generation !== audioTestUiGeneration || !sync.session.open) return;
+      button.textContent = activeLabel;
+      resetAudioTestLabel = () => { button.textContent = idleLabel; };
+      audioTestLabelTimer = setTimeout(clearAudioTestLabel, duration);
+      revealControlsAndScheduleHide();
+    }
+
     function stopPlayback(immediate) {
       wakeLockWanted = false;
       releaseWakeLock();
-      clearTimeout(testTimer);
+      cancelAudioTest();
       if (!immediate && state.status === 'running') {
         state.status = 'stopping';
         state.stopTargetTheta = Math.ceil(state.theta / Math.PI) * Math.PI;
@@ -1421,21 +1463,11 @@
     sync.connect();
     global.__avDebug = () => ({ role: 'patient', ...state });
 
-    listen(testLeftBtn, 'click', async () => {
-      await audio.playChannelTest('left');
-      testLeftBtn.textContent = '◄ Sol Çalıyor...';
-      setTimeout(() => {
-        testLeftBtn.textContent = '◄ Sol Kulaklık';
-      }, 900);
-    });
+    listen(testLeftBtn, 'click', () =>
+      runAudioTest(testLeftBtn, 'left', '◄ Sol Çalıyor...', '◄ Sol Kulaklık', 900));
 
-    listen(testRightBtn, 'click', async () => {
-      await audio.playChannelTest('right');
-      testRightBtn.textContent = 'Sağ Çalıyor... ►';
-      setTimeout(() => {
-        testRightBtn.textContent = 'Sağ Kulaklık ►';
-      }, 900);
-    });
+    listen(testRightBtn, 'click', () =>
+      runAudioTest(testRightBtn, 'right', 'Sağ Çalıyor... ►', 'Sağ Kulaklık ►', 900));
 
     listen(joinBtn, 'click', async () => {
       await audio.unlock();
@@ -1465,18 +1497,8 @@
       revealControlsAndScheduleHide();
     });
 
-    listen(barTestBtn, 'click', async () => {
-      await audio.playChannelTest('left');
-      barTestBtn.textContent = 'Sol ► Sağ...';
-      if (!sync.session.open) return;
-      testTimer = setTimeout(() => {
-        audio.playChannelTest('right');
-      }, 360);
-      setTimeout(() => {
-        barTestBtn.textContent = 'Sol / Sağ Test';
-      }, 1200);
-      revealControlsAndScheduleHide();
-    });
+    listen(barTestBtn, 'click', () =>
+      runAudioTest(barTestBtn, 'both', 'Sol ► Sağ...', 'Sol / Sağ Test', 1200));
 
     listen(fullscreenBtn, 'click', async () => {
       try {
@@ -1550,7 +1572,7 @@
 
     return () => {
       if (rafId) global.cancelAnimationFrame(rafId);
-      clearTimeout(testTimer);
+      cancelAudioTest();
       if (hideControlsTimer) clearTimeout(hideControlsTimer);
       audio.setEnabled(false);
       sync.destroy();

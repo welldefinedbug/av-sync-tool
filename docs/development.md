@@ -23,7 +23,8 @@ dependencies. Allow time for the actual preview and activity limits to elapse.
 | Lifecycle and storage | [Model tests](../tests/session.mjs) check permission, expiry, settings validation, canonical hashing and record consumption. |
 | Protocol and timing | [Endpoint tests](../tests/protocol.mjs) use separate document contexts, controlled delivery and clock advances for loss, replay, duplicate messages, stale epochs, ACK recovery, rejection, report requests, coalescing, deadline expiry and delayed digests. |
 | Browser interaction | [Smoke tests](../tests/smoke.mjs) exercise the same-browser limit, preview isolation, cooldown, instant changes, speed smoothing and mobile layout. |
-| Playback and reconnection | [Browser tests](../tests/browser.mjs) cover participant STOP, restart, an audio application failure, refresh, record cleanup, channel replacement, paused host JavaScript and the remote activity timeout. |
+| Local audio tests | [Audio tests](../tests/audio.mjs) check single and dual channel test cancellation, replacement and pending audio unlock. |
+| Playback and reconnection | [Browser tests](../tests/browser.mjs) cover participant STOP, restart, an audio application failure, session creation error and recovery, refresh, record cleanup, channel replacement, paused host JavaScript and the remote activity timeout. |
 
 The browser transport test routes signaling locally with Playwright and checks
 the bundled PeerJS data-channel options. If Chromium finishes gathering without
