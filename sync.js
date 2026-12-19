@@ -421,8 +421,9 @@
         if (p.rejectedVersion !== this.pending.version) return;
         this.startPending = false;
         this.rejected = this.pending;
-        this.options.onVerification('rejected', p.reason);
-        if (this.confirmed && this.confirmed.version === p.appliedVersion) {
+        const retained = Boolean(this.confirmed && this.confirmed.version === p.appliedVersion);
+        this.options.onVerification('rejected', p.reason, retained);
+        if (retained) {
           this.resolve(this.confirmed, true);
         } else if (!this.confirmed && !p.appliedVersion) {
           this.resolve(null, true);
@@ -512,6 +513,7 @@
       this.clientId = generateSessionId(32);
       this.audioReady = false;
       this.applied = null;
+      this.applicationUncertain = false;
       this.oneWayMs = 0;
     }
 
@@ -651,7 +653,7 @@
           break;
         case 'START':
           if (!this.session.permitted && this.epochApplied && p.configVersion === this.applied.version &&
-              this.session.start()) this.options.onStart(p.theta, this.oneWayMs);
+              this.retainsApplied() && this.session.start()) this.options.onStart(p.theta, this.oneWayMs);
           break;
         case 'HOST_PING':
           this.session.heartbeat(performance.now());
@@ -662,53 +664,99 @@
       }
     }
 
+    readSettings() {
+      try {
+        const config = this.options.getAppliedSettings();
+        return validSettings(config) ? settingsOf(config) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    retainsApplied() {
+      const config = this.readSettings();
+      return !this.applicationUncertain && !!this.applied && !!config &&
+        sameSettings(config, this.applied.config);
+    }
+
+    // The version denotes the last successful application; the values are live
+    // software readback. No verified version is reported for an unknown outcome.
+    observation() {
+      if (!this.epochApplied || this.applicationUncertain || !this.applied) return null;
+      const config = this.readSettings();
+      return config ? { version: this.applied.version, config } : null;
+    }
+
     apply({ configVersion, configuration }, seq) {
       const previous = this.applied;
       const nack = reason => this.send('CONFIG_NACK', { replyTo: seq, rejectedVersion: configVersion,
-        appliedVersion: previous?.version || 0, reason });
+        appliedVersion: this.epochApplied && this.retainsApplied() ? previous.version : 0, reason });
       if (!validSettings(configuration)) return nack('INVALID_CONFIG');
       if (previous && configVersion < previous.version) return nack('STALE_VERSION');
-      if (previous && configVersion === previous.version) {
-        if (!sameSettings(previous.config, configuration)) return nack('VERSION_CONFLICT');
-      } else {
+      if (previous && configVersion === previous.version &&
+          !sameSettings(previous.config, configuration)) return nack('VERSION_CONFLICT');
+
+      // Reapply even the same version if the prior outcome or readback changed.
+      if (!previous || configVersion !== previous.version || !this.retainsApplied()) {
         let config;
         try {
-          config = this.options.applySettings(settingsOf(configuration));
-          if (!validSettings(config) || !sameSettings(config, configuration)) return nack('APPLY_FAILED');
-        } catch {
+          const result = this.options.applySettings(settingsOf(configuration));
+          config = this.readSettings();
+          if (!validSettings(result) || !sameSettings(result, configuration) ||
+              !config || !sameSettings(config, configuration)) {
+            this.applicationUncertain = true;
+            return nack('APPLY_FAILED');
+          }
+        } catch (error) {
+          // A normal rejection is safe to continue only when the application
+          // explicitly reports a successful restoration and readback agrees.
+          this.applicationUncertain = !(
+            error?.previousSettingsRestored === true && this.retainsApplied());
           return nack('APPLY_FAILED');
         }
-        this.applied = { version: configVersion, config, digest: hashSettings(config) };
+        this.applied = { version: configVersion, config };
+        this.applicationUncertain = false;
       }
       this.epochApplied = true;
       this.report('CONFIG_ACK', seq);
     }
 
-    // Never block STOP or connection health behind an asynchronous digest.
+    // Digest completion must not publish old readback after any state change,
+    // failure, or connection replacement. STOP itself remains synchronous.
+    observationIsCurrent(snapshot, applied, nonce) {
+      if (nonce !== this.nonce || applied !== this.applied || !this.checkHealth()) return false;
+      const current = this.observation();
+      return snapshot ? !!current && current.version === snapshot.version &&
+        sameSettings(current.config, snapshot.config) : current === null;
+    }
+
     async report(type, replyTo) {
-      const snapshot = this.applied;
+      const snapshot = this.observation();
+      if (!snapshot || (type === 'CONFIG_ACK' && !sameSettings(snapshot.config, this.applied.config))) return;
+      const applied = this.applied;
       const nonce = this.nonce;
       try {
-        await snapshot.digest;
+        await hashSettings(snapshot.config);
       } catch {
-        if (nonce === this.nonce && snapshot === this.applied) this.suspend();
+        if (nonce === this.nonce && applied === this.applied) this.suspend();
         return;
       }
-      if (nonce === this.nonce && snapshot === this.applied && this.checkHealth()) {
+      if (this.observationIsCurrent(snapshot, applied, nonce)) {
         this.send(type, { replyTo, appliedVersion: snapshot.version, appliedConfig: snapshot.config });
       }
     }
 
     async replyToPing(pingId) {
-      const snapshot = this.applied;
+      const snapshot = this.observation();
+      const applied = this.applied;
       const nonce = this.nonce;
       let configHash;
       try {
-        configHash = snapshot ? await snapshot.digest : null;
+        configHash = snapshot ? await hashSettings(snapshot.config) : null;
       } catch {
         return;
       }
-      if (nonce !== this.nonce || snapshot !== this.applied || !this.checkHealth()) return;
+      if (!this.observationIsCurrent(snapshot, applied, nonce)) return;
       this.send('CLIENT_PONG', { pingId, appliedVersion: snapshot?.version || 0, configHash,
         ...this.presence(), ...this.options.getLocalProgress() });
     }

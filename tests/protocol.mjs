@@ -79,8 +79,13 @@ function pair() {
       onVerification(status, detail) { ui.status = status; ui.detail = detail; },
       getTheta: () => 0.5,
       getLocalProgress: () => ({theta: 2, status: ui.running ? 'running' : 'idle'}),
+      getAppliedSettings() { return structuredClone(ui.config); },
       applySettings(c) {
-        if (ui.fail) throw Error('application failed');
+        if (ui.fail) {
+          const error = Error('application failed');
+          error.previousSettingsRestored = true;
+          throw error;
+        }
         ui.config = structuredClone(c);
         return ui.config;
       }
@@ -276,4 +281,123 @@ test('AT-23 completing an older digest last cannot publish a stale ACK or hash',
   const pong = w.last('CLIENT_PONG').payload;
   assert.equal(pong.appliedVersion, 2);
   assert.equal(pong.configHash, hash(JSON.stringify({...config, pitch: 'high'})).toString('hex'));
+});
+
+test('current configuration readback is hashed and reported, not the last accepted snapshot', async () => {
+  const w = pair();
+  await w.start();
+  w.client.ui.config.hz = 440;
+  w.advance(1200);
+  await w.drain();
+  assert.equal(w.last('CLIENT_PONG').payload.configHash,
+    hash(JSON.stringify({...config, hz: 440})).toString('hex'));
+  assert.equal(w.last('CONFIG_REPORT').payload.appliedConfig.hz, 440);
+  assert.equal(w.host.confirmed.config.hz, 528);
+  assert.ok(w.host.session.permitted && w.client.session.permitted);
+  for (let i = 0; i < 3; i++) {
+    w.advance(1200);
+    await w.drain();
+  }
+  assert.equal(w.host.ui.status, 'timeout');
+  assert.ok(!w.host.session.permitted && !w.client.session.permitted);
+});
+
+test('uncertain application outcome cannot confirm the cached version even if readback later matches', async () => {
+  const w = pair();
+  await w.start();
+  w.client.options.applySettings = c => {
+    // The component may have changed before throwing; retention is not established.
+    w.client.ui.config = {...c};
+    throw Error('application failed without established restoration');
+  };
+  w.advance(100);
+  w.host.update({...config, hz: 440});
+  await w.drain();
+  assert.equal(w.last('CONFIG_NACK').payload.appliedVersion, 0);
+  assert.ok(w.host.session.permitted && w.client.session.permitted);
+  // Matching properties alone cannot clear an explicitly uncertain outcome.
+  w.client.ui.config = {...config};
+  w.advance(1200);
+  await w.drain();
+  assert.equal(w.last('CLIENT_PONG').payload.appliedVersion, 0);
+  assert.equal(w.last('CLIENT_PONG').payload.configHash, null);
+  assert.equal(w.count('CONFIG_REPORT'), 0);
+  w.advance(1900);
+  await w.drain();
+  assert.equal(w.host.ui.status, 'timeout');
+  assert.ok(!w.client.session.permitted && !w.host.session.permitted);
+});
+
+test('retention claim is checked against live settings before sending NACK', async () => {
+  const w = pair();
+  await w.start();
+  w.client.options.applySettings = c => {
+    w.client.ui.config = {...c};
+    const error = Error('application failed');
+    error.previousSettingsRestored = true;
+    throw error;
+  };
+  w.advance(100);
+  w.host.update({...config, hz: 440});
+  await w.drain();
+  assert.equal(w.last('CONFIG_NACK').payload.appliedVersion, 0);
+  w.advance(1200);
+  await w.drain();
+  assert.equal(w.last('CLIENT_PONG').payload.appliedVersion, 0);
+  assert.equal(w.count('CONFIG_REPORT'), 0);
+});
+
+test('readback changing while PONG digest is pending cannot publish an obsolete hash', async () => {
+  const w = pair();
+  await w.start();
+  let release;
+  w.digest = bytes => new Promise(resolve => { release = () => resolve(hash(bytes)); });
+  w.host.ping();
+  await w.drain();
+  w.client.ui.config.hz = 440;
+  release();
+  await w.drain();
+  assert.equal(w.count('CLIENT_PONG'), 0);
+  w.digest = hash;
+  w.host.ping();
+  await w.drain();
+  assert.equal(w.last('CLIENT_PONG').payload.configHash,
+    hash(JSON.stringify({...config, hz: 440})).toString('hex'));
+});
+
+test('unreadable readback signals no verified version and blocks START', async () => {
+  const w = pair();
+  await w.drain();
+  w.client.options.getAppliedSettings = () => { throw Error('readback unavailable'); };
+  w.host.start(config);
+  await w.drain();
+  assert.equal(w.client.ui.starts, 0);
+  w.advance(1200);
+  await w.drain();
+  assert.equal(w.last('CLIENT_PONG').payload.appliedVersion, 0);
+  assert.equal(w.last('CLIENT_PONG').payload.configHash, null);
+  assert.equal(w.count('CONFIG_REPORT'), 0);
+});
+
+test('identical version is reapplied after uncertain outcome and fresh epoch', async () => {
+  const w = pair();
+  await w.start();
+  w.client.options.applySettings = () => { throw Error('uncertain application'); };
+  w.client.ui.config.hz = 440;
+  w.host.send('CONFIG_UPDATE', {configVersion: 1, configuration: config});
+  await w.drain();
+  assert.equal(w.last('CONFIG_NACK').payload.appliedVersion, 0);
+  let applications = 0;
+  w.client.options.applySettings = c => {
+    applications++;
+    return w.client.ui.config = {...c};
+  };
+  // Expire both endpoints and establish a new epoch with the desired config.
+  w.advance(5001);
+  w.client.checkHealth();
+  w.host.checkHealth();
+  await w.drain();
+  assert.equal(applications, 1);
+  assert.equal(w.host.confirmed.config.hz, 528);
+  assert.ok(!w.client.session.permitted && !w.host.session.permitted);
 });

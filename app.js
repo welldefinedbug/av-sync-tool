@@ -466,12 +466,14 @@
         verification.textContent = '';
         if (previewOn) cancelPreview();
       },
-      onVerification: (status) => {
+      onVerification: (status, reason, retained) => {
         verified = status === 'confirmed';
         const labels = {
           pending: 'Ayarlar doğrulanıyor…',
           confirmed: 'Katılımcı ayarları doğrulandı.',
-          rejected: 'Yeni ayarlar uygulanamadı. Son geçerli ayarlar korundu.',
+          rejected: retained
+            ? 'Yeni ayarlar uygulanamadı. Son geçerli ayarlar korundu.'
+            : 'Yeni ayarlar uygulanamadı. Mevcut ayarlar doğrulanamadı.',
           timeout: 'Ayarlar doğrulanamadı. Akış durduruldu.'
         };
         verification.textContent = labels[status];
@@ -1333,6 +1335,10 @@
       }
     }
 
+    function getAppliedSettings() {
+      return { ...settingsOf(state), soundMode: audio.soundMode, hz: audio.hz, pitch: audio.pitch };
+    }
+
     function applySettings(config) {
       const previous = settingsOf(state);
       try {
@@ -1343,11 +1349,21 @@
             previous.soundMode !== 'sweep') audio.startSweep();
         Object.assign(state, accepted);
         if (state.status === 'idle') state.speedEff = state.speed;
-        return settingsOf(state);
+        return getAppliedSettings();
       } catch (error) {
-        audio.setConfig(previous);
-        if (hasJoined && state.status === 'running' && previous.soundMode === 'sweep') audio.startSweep();
-        throw error;
+        let restored = false;
+        try {
+          audio.setConfig(previous);
+          if (hasJoined && state.status === 'running' && previous.soundMode === 'sweep') audio.startSweep();
+          Object.assign(state, previous);
+          if (state.status === 'idle') state.speedEff = state.speed;
+          restored = sameSettings(previous, getAppliedSettings());
+        } catch {
+          // An unsuccessful restoration cannot establish the prior settings.
+        }
+        const failure = new Error('Ayarlar uygulanamadı.', { cause: error });
+        failure.previousSettingsRestored = restored;
+        throw failure;
       }
     }
 
@@ -1409,6 +1425,7 @@
     const sync = new ClientSyncManager({
       sessionId,
       applySettings,
+      getAppliedSettings,
       onStart: beginPlayback,
       onStop: stopPlayback,
       getLocalProgress: () => ({ theta: state.theta, status: state.status }),

@@ -65,19 +65,32 @@ The host validates complete snapshots and increments the version on changes.
 One update can be outstanding. Edits coalesce to the latest desired version.
 The client validates without coercion, applies audio settings and updates the
 visual target before taking a snapshot for hashing and acknowledgement.
-The same version with identical values is idempotent. Rejection reasons are
-INVALID_CONFIG, STALE_VERSION, VERSION_CONFLICT and APPLY_FAILED. A normal
-rejection leaves the previous valid settings and running permission intact.
-A subsequent therapist request can retry a rejected setting with a new version.
+The same version with identical values is idempotent when readback still
+matches; a new application is needed if the outcome is uncertain or readback
+has changed. Rejection reasons are INVALID_CONFIG, STALE_VERSION,
+VERSION_CONFLICT and APPLY_FAILED. A normal rejection reports the prior version
+only if it is known to be retained. Otherwise the NACK reports version 0.
+A subsequent therapist request can retry a rejected setting with a new version
+once verification has resolved; an uncertain outcome can also be recovered by
+an explicit new connection or session.
 
-Digest work is cached per snapshot. Async replies check the captured snapshot
-and epoch before sending. STOP processing stays synchronous. The host matches
+ACK, PONG and full reports read the current software configuration from the
+visual and audio state. A PONG hashes this readback, not the cached successful
+configuration. Its positive version denotes the last successful application;
+the hash (or the values in a full report) may differ and must also match.
+An unreadable or uncertain result reports version 0 and a null hash in PONG,
+and cannot provide an affirmative configuration report. Async replies check
+readback, application snapshot and epoch again before sending. STOP processing
+stays synchronous. The host matches
 an ACK against the sent sequence, version and all values. A matching version
 and digest on a subsequent pong can recover a missing ACK. A mismatch prompts
 a full report. An unresolved check revokes permission and stops execution.
 Late confirmation alone cannot restart it. A NACK identifying the confirmed
-retained version resolves the pending check. Verification concerns software
-settings only and cannot measure physical audio or visual output.
+retained version resolves the pending check. When restoration throws, an
+otherwise matching property readback is insufficient to establish that the
+previous application is intact; a successful reapplication is needed.
+Verification concerns software settings only and cannot measure physical audio
+or visual output.
 
 ## Nominal timing
 

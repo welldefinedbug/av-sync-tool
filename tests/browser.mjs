@@ -124,6 +124,47 @@ export async function lifecycle(browser, base) {
   await context.close();
 }
 
+// An uncertain component application must not be accepted from stale readback.
+export async function uncertainApplication(browser, base) {
+  const context = await browser.newContext({serviceWorkers: 'block'});
+  await context.route('**/*', route => route.request().url().startsWith(base) ? route.continue() : route.abort());
+  await context.routeWebSocket('**/*', () => {});
+  const host = await context.newPage();
+  const participant = await context.newPage();
+  const errors = [];
+  for (const page of [host, participant]) page.on('pageerror', e => errors.push(e.message));
+  await host.goto(base);
+  await waitStatus(host, 'idle');
+  await participant.goto(await invite(host));
+  await verified(host);
+  await participant.click('#patient-join-btn');
+  await host.click('#start-stop-btn');
+  await waitStatus(participant, 'running');
+  await participant.evaluate(() => {
+    const engine = window.BilateralAudioEngine.prototype;
+    const setConfig = engine.setConfig;
+    let failed = false;
+    engine.setConfig = function (settings) {
+      if (settings.soundMode === 'pulse') {
+        this.hz = 440;
+        failed = true;
+        throw Error('test component failure');
+      }
+      if (failed) throw Error('test restoration failure');
+      return setConfig.call(this, settings);
+    };
+  });
+  await host.click('#apply-mode-instant');
+  await host.click('[data-sound-mode="pulse"]');
+  await host.waitForFunction(() =>
+    document.querySelector('#guardrail-notice').textContent.includes('Mevcut ayarlar doğrulanamadı'));
+  await waitStatus(participant, 'idle');
+  await waitStatus(host, 'idle');
+  assert.match(await host.locator('#config-status').textContent(), /doğrulanamadı/);
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
 // Route the bundled PeerJS signaling exchange entirely inside this test.
 // ICE uses local candidates. Chromium negotiates and carries the data itself.
 export async function rtc(browser, base, simulated = false) {
